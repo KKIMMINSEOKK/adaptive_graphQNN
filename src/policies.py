@@ -1,0 +1,283 @@
+"""Shot-allocation policies: repository adaptive-shot and neighbor-aware variants.
+
+A policy decides, after each cumulative stage, which still-active nodes stop.
+All nodes in the inference pool are measured synchronously: at stage k every
+active node has k+1 stages of counts, stopped nodes keep their final estimate.
+Neighbor-aware rules read the CURRENT finite-shot estimates of graph neighbors
+(never analytic probabilities); optionally training-node labels act as
+unmeasured one-hot neighbors (transductive setting).
+
+Stopping rules (delta = validation-calibrated margin at the current stage, m =
+own top-1/top-2 margin, top = own argmax):
+  fixed        : every node gets the same stage
+  as           : m > delta                                       (repository rule)
+  degree       : m > delta * clip(((d_med+1)/(d+1))^alpha, .5, 2) (structure only)
+  agree_scale  : m > delta * exp(-alpha * (2a - 1)), a = weighted share of
+                 neighbors whose argmax equals top (0.5 if no neighbors)
+  agree_gate   : m > delta  or  (a >= tau and m > beta * delta)   (early exit)
+  agree_strict : (m > delta and (a >= tau or no neighbors))  or  m > beta * delta
+  evidence     : m + lam * s > delta, s = neighbor-mixture margin of top vs best rival
+  fuse         : margin(fused) > delta, fused = own estimate combined with neighbors
+  fuse_own     : like fuse but also requires argmax(fused) == top; prediction is own
+
+Final prediction: own estimate (fuse="none") or a neighbor fusion
+  lin : (1 - lam) * p_i + lam * Q_i,  Q_i = weighted mean of neighbor estimates
+  poe : softmax(log p_i + lam * sum_j w_ij log p_j)   (product of experts)
+
+Neighbor weights "static[*dynamic...]":
+  static : uni | gcn (1/sqrt((d_i+1)(d_j+1))) | feat (cosine of input features)
+           | emb (positive cosine of PQC input angles)
+  dynamic: conf (neighbor margin) | shots (neighbor shots / max) | bhat
+           (Bhattacharyya similarity between own and neighbor estimates)
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from typing import Dict, List, Tuple
+
+import numpy as np
+import scipy.sparse as sp
+
+from .shot_sim import ShotContext, margin
+
+
+@dataclass(frozen=True)
+class Policy:
+    rule: str
+    weights: str = "uni"
+    alpha: float = 0.0
+    beta: float = 0.0
+    tau: float = 0.0
+    lam: float = 0.0
+    fuse: str = "none"
+    labels: bool = False
+    hops: int = 1
+    fixed_stage: int = -1
+    rewire: bool = False   # control: neighbors replaced by random nodes (in-degree kept)
+
+    @property
+    def name(self) -> str:
+        if self.rule == "fixed":
+            base = f"fixed[{self.fixed_stage}]"
+        elif self.rule == "as":
+            base = "as"
+        else:
+            parts = [self.rule, self.weights]
+            for k in ("alpha", "beta", "tau", "lam"):
+                v = getattr(self, k)
+                if v:
+                    parts.append(f"{k}={v:g}")
+            base = "|".join(parts)
+        if self.fuse != "none":
+            base += f"+{self.fuse}({self.weights},lam={self.lam:g})"
+        if self.labels:
+            base += "+labels"
+        if self.hops > 1:
+            base += f"+hops{self.hops}"
+        if self.rewire:
+            base += "+rewired"
+        return base
+
+    @property
+    def uses_neighbors(self) -> bool:
+        return self.rule not in ("fixed", "as", "degree") or self.fuse != "none"
+
+    def as_dict(self) -> Dict:
+        return {**asdict(self), "name": self.name}
+
+
+def _cosine_rows(a: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    n = np.linalg.norm(a, axis=1)
+    n[n == 0] = 1.0
+    return np.einsum("ij,ij->i", a[rows], a[cols]) / (n[rows] * n[cols])
+
+
+class NeighborGraph:
+    """Edge lists (i <- j) and static edge weights, cached per hop setting."""
+
+    def __init__(self, ctx: ShotContext, stages: List[int]) -> None:
+        self.ctx = ctx
+        self.N = len(ctx.y)
+        self.C = ctx.n_classes
+        self.stages = np.asarray(stages, dtype=np.float64)
+        src, dst = ctx.edge_index
+        keep = src != dst
+        A = sp.coo_matrix((np.ones(int(keep.sum())), (dst[keep], src[keep])), shape=(self.N, self.N)).tocsr()
+        A.data[:] = 1.0
+        self.A1 = A
+        self.deg = np.asarray(A.sum(axis=1)).ravel()
+        self.labels_onehot = np.eye(self.C)[ctx.y]
+        self._edges: Dict[Tuple[int, bool], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._static: Dict[Tuple[int, bool, str], np.ndarray] = {}
+
+    def edges(self, hops: int, rewire: bool = False):
+        key = (hops, rewire)
+        if key not in self._edges and rewire:
+            # Every node keeps its number of neighbors, but each neighbor is replaced
+            # by a uniformly random other node (fixed permutation of edge sources).
+            rows, cols, hop_w = self.edges(hops, False)
+            rng = np.random.default_rng(12345 + hops)
+            cols = rng.permutation(cols)
+            same = cols == rows
+            cols[same] = (cols[same] + 1) % self.N
+            self._edges[key] = (rows, cols, hop_w)
+        if key not in self._edges:
+            if hops == 1:
+                coo = self.A1.tocoo()
+                rows, cols, hop_w = coo.row, coo.col, np.ones(coo.nnz)
+            else:
+                A2 = (self.A1 @ self.A1).tocsr()
+                A2.setdiag(0)
+                A2 = A2 - A2.multiply(self.A1)
+                A2.eliminate_zeros()
+                c1, c2 = self.A1.tocoo(), A2.tocoo()
+                rows = np.concatenate([c1.row, c2.row])
+                cols = np.concatenate([c1.col, c2.col])
+                hop_w = np.concatenate([np.ones(c1.nnz), np.full(c2.nnz, 0.5)])
+            self._edges[key] = (rows.astype(np.int64), cols.astype(np.int64), hop_w)
+        return self._edges[key]
+
+    def static_weight(self, hops: int, scheme: str, rewire: bool = False) -> np.ndarray:
+        key = (hops, rewire, scheme)
+        if key not in self._static:
+            rows, cols, hop_w = self.edges(hops, rewire)
+            if scheme == "uni":
+                w = np.ones(len(rows))
+            elif scheme == "gcn":
+                w = 1.0 / np.sqrt((self.deg[rows] + 1) * (self.deg[cols] + 1))
+            elif scheme == "feat":
+                w = np.clip(_cosine_rows(self.ctx.x, rows, cols), 0.0, None)
+            elif scheme == "emb":
+                w = np.clip(_cosine_rows(self.ctx.angles, rows, cols), 0.0, None)
+            else:
+                raise ValueError(f"Unknown static weight scheme: {scheme}")
+            self._static[key] = w * hop_w
+        return self._static[key]
+
+    def mix(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray, src_vals: np.ndarray | None = None):
+        """Weighted neighbor aggregate of src_vals (default: neighbor estimates).
+
+        Returns (Q, wsum): Q (N, C) and the total edge weight per node (0 = no
+        usable neighbor). Measured pool nodes contribute their current estimate;
+        training nodes contribute their one-hot label only if pol.labels.
+        """
+        rows, cols, _ = self.edges(pol.hops, pol.rewire)
+        static, *dyn = pol.weights.split("*")
+        w = self.static_weight(pol.hops, static, pol.rewire).copy()
+        pool = self.ctx.pool
+        src = np.where(pool[:, None], est, self.labels_onehot if pol.labels else 0.0)
+        valid = pool[cols] | (pol.labels & ~pool[cols])
+        w *= valid
+        for d in dyn:
+            if d == "conf":
+                w *= np.where(pool[cols], margin(src[cols]), 1.0)
+            elif d == "shots":
+                w *= np.where(pool[cols], self.stages[np.maximum(stage_of[cols], 0)] / self.stages[-1], 1.0)
+            elif d == "bhat":
+                w *= np.sqrt(np.clip(est[rows] * src[cols], 0.0, None)).sum(axis=1)
+            else:
+                raise ValueError(f"Unknown dynamic weight: {d}")
+        vals = src if src_vals is None else src_vals
+        wsum = np.bincount(rows, weights=w, minlength=self.N)
+        Q = np.stack([np.bincount(rows, weights=w * vals[cols, c], minlength=self.N) for c in range(vals.shape[1])], 1)
+        has = wsum > 1e-12
+        Q[has] /= wsum[has, None]
+        return Q, wsum
+
+    def fuse(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray) -> np.ndarray:
+        if pol.fuse == "lin":
+            Q, wsum = self.mix(pol, est, stage_of)
+            out = est.copy()
+            has = wsum > 1e-12
+            out[has] = (1 - pol.lam) * est[has] + pol.lam * Q[has]
+            return out
+        if pol.fuse == "poe":
+            pool = self.ctx.pool
+            logs = np.log(np.clip(np.where(pool[:, None], est, self.labels_onehot), 1e-4, None))
+            L, wsum = self.mix(pol, est, stage_of, src_vals=logs)
+            z = np.log(np.clip(est, 1e-4, None)) + pol.lam * L
+            z -= z.max(axis=1, keepdims=True)
+            e = np.exp(z)
+            return e / e.sum(axis=1, keepdims=True)
+        return est
+
+    def agreement(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray):
+        top = est.argmax(1)
+        pool = self.ctx.pool
+        votes_src = np.eye(self.C)[np.where(pool, est.argmax(1), self.ctx.y)]
+        V, wsum = self.mix(pol, est, stage_of, src_vals=votes_src)
+        has = wsum > 1e-12
+        a = np.full(self.N, 0.5)
+        a[has] = V[has, top[has]]
+        return a, has
+
+    def evidence(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray) -> np.ndarray:
+        Q, wsum = self.mix(pol, est, stage_of)
+        top = est.argmax(1)
+        q_top = Q[np.arange(self.N), top]
+        Qr = Q.copy()
+        Qr[np.arange(self.N), top] = -np.inf
+        s = q_top - Qr.max(axis=1)
+        return np.where(wsum > 1e-12, s, 0.0)
+
+
+def stop_decision(pol: Policy, g: NeighborGraph, est: np.ndarray, stage_of: np.ndarray, delta: float) -> np.ndarray:
+    m = margin(est)
+    r = pol.rule
+    if r == "as":
+        return m > delta
+    if r == "degree":
+        f = np.clip(((np.median(g.deg) + 1) / (g.deg + 1)) ** pol.alpha, 0.5, 2.0)
+        return m > delta * f
+    if r in ("agree_scale", "agree_gate", "agree_strict"):
+        a, has = g.agreement(pol, est, stage_of)
+        if r == "agree_scale":
+            return m > delta * np.exp(-pol.alpha * (2 * a - 1))
+        if r == "agree_gate":
+            return (m > delta) | ((a >= pol.tau) & has & (m > pol.beta * delta))
+        return ((m > delta) & ((a >= pol.tau) | ~has)) | (m > pol.beta * delta)
+    if r == "evidence":
+        return m + pol.lam * g.evidence(pol, est, stage_of) > delta
+    if r in ("fuse", "fuse_own"):
+        # fuse_own predicts with its own estimate (pol.fuse == "none") but decides
+        # with a linear neighbor fusion.
+        f = g.fuse(pol if r == "fuse" else replace(pol, fuse="lin"), est, stage_of)
+        ok = margin(f) > delta
+        if r == "fuse_own":
+            ok &= f.argmax(1) == est.argmax(1)
+        return ok
+    raise ValueError(f"Unknown rule: {r}")
+
+
+def run_policy(pol: Policy, g: NeighborGraph, P: np.ndarray, deltas: np.ndarray | None):
+    """Simulate one policy on one repetition.
+
+    P: (K, N, C) stage estimates. Returns (final probabilities (N, C), stop
+    stage index (N,), -1 for nodes outside the pool).
+    """
+    K, N, _ = P.shape
+    pool = g.ctx.pool
+    ar = np.arange(N)
+    stop = np.where(pool, -1, -2)
+    if pol.rule == "fixed":
+        stop[pool] = pol.fixed_stage
+    else:
+        for k in range(K):
+            active = stop == -1
+            if k == K - 1:
+                stop[active] = k
+                break
+            stage_of = np.where(stop >= 0, stop, k)
+            est = P[np.maximum(stage_of, 0), ar]
+            stop[active & stop_decision(pol, g, est, stage_of, float(deltas[k]))] = k
+    stage_of = np.maximum(stop, 0)
+    est = P[stage_of, ar].astype(np.float64)
+    final = g.fuse(pol, est, np.where(pool, stop, -1)) if pol.fuse != "none" else est
+    return final, np.where(pool, stop, -1)
+
+
+def analytic_prediction(pol: Policy, g: NeighborGraph) -> np.ndarray:
+    """Prediction of the policy's final rule with exact (infinite-shot) estimates."""
+    K = len(g.stages)
+    est = g.ctx.p_analytic
+    return g.fuse(pol, est, np.full(g.N, K - 1)) if pol.fuse != "none" else est

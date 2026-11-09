@@ -1,0 +1,228 @@
+# GraphQNN Baseline: GCN + Quantum Classifier on Cora / CiteSeer
+
+Neighbor-aware adaptive-shot inference for graph node classification with a
+variational quantum classifier (VQC). The model and evaluation protocol follow
+[AdaptiveShot_HybridQAD_Framework](https://github.com/msudipto/AdaptiveShot_HybridQAD_Framework)
+(arXiv:2610.05835): hybrid embedder -> VQC -> classical head, analytic training,
+finite-shot evaluation of the frozen checkpoint.
+
+**Question.** With one trained GCN + VQC model, can the measurement-allocation
+policy use the graph (the neighbors' finite-shot results) to spend fewer shots
+than the repository's adaptive-shot rule (AS), which only looks at each node's
+own measurements?
+
+All quantum computation is ideal simulation (PennyLane `default.qubit`): training
+uses exact expectations, inference draws multinomial shot counts from the exact
+measurement distribution. Device noise, readout errors and execution cost are not
+modeled; the same scope as the source paper.
+
+## Setup
+
+```bash
+conda create -n qiskit python=3.13 && conda activate qiskit   # tested: Python 3.13.7
+pip install -r requirements.txt
+```
+
+Planetoid data (public split) is downloaded to `data/planetoid/` on first use.
+
+## Model
+
+```
+node features + graph
+  -> 2-layer GCN -> 8 angles = tanh(.) * pi
+  -> VQC: RY encoding + 2 x (Rot on every wire, CNOT chain), 8 qubits
+  -> <Z_i> on wires 0..C-1  (Cora C=7, CiteSeer C=6)
+  -> MLP head (C -> 32 -> C) -> log_softmax
+```
+
+Full-batch training on the Planetoid public split (Cora 140/500/1000, CiteSeer
+120/500/1000), 5 seeds. Validation accuracy selects the checkpoint; the test
+split is never used for selection. Hyperparameters (validation-selected, 3
+seeds): lr 0.05, dropout 0.8, no gradient clipping, 500 epochs without early
+stopping, weight decay 5e-4 on the GCN only. `default.qubit` + backprop
+simulates each node batch as one broadcasted statevector (30-100x faster than
+`lightning.qubit` + adjoint at 8 qubits).
+
+## Protocols
+
+**Fixed-shot** (`src/finite_shots.py`): the exact joint Z-basis distribution of
+the readout wires (2^C outcomes) is computed and checked against the analytic
+probabilities; counts are drawn at 128/256/512/1024 shots, `<Z_i>` is
+re-estimated and passed to the trained head.
+
+**Repository-style adaptive shots** (`src/adaptive_shots.py`): multiclass port
+of the repository rule. Nodes are measured in cumulative stages 128 -> 256 ->
+512 -> 1024 and stop once their top-1/top-2 margin exceeds delta_k(q), the
+q-quantile of 2 * max_c |p_hat_c - p_c| on validation nodes (for C = 2 this is
+the repository rule). Policies: Fixed-s, AS-VQC-90/95/99, and a budget-shuffled
+control with the AS-95 shot histogram randomly reassigned across nodes.
+
+**Neighbor-aware policies** (`src/policies.py`, `src/neighbor_study.py`):
+
+* Synchronous rounds: all non-training nodes are measured stage by stage; after
+  each stage every active node decides from its own estimate and its
+  neighbors' current estimates. Cost = average shots over all measured nodes,
+  neighbors included.
+* All policies share the same measurement outcomes per repetition
+  (`src/shot_sim.py`), so differences come from allocation alone.
+* Each policy's budget knob q is swept; policies are compared at the budgets
+  AS uses at q = 0.7 ... 0.999.
+* Screening (seeds 0-1, 4 reps, ~1000 configurations) selects on validation
+  nodes; confirmation uses fresh randomness, all 5 seeds, 20 reps, test nodes.
+* Controls: structure-only rule (degree), post-hoc neighbor fusion after AS
+  (for rules that fuse predictions), and randomly rewired neighbors (each node
+  keeps its neighbor count; homophily check).
+
+Policy families (stopping rules; m = own top-1/top-2 margin, delta = calibrated
+margin at the current stage):
+
+| Family | Rule |
+|---|---|
+| `as` | m > delta (repository) |
+| `degree` | delta scaled by node degree (structure only) |
+| `evidence` | m + lam * s > delta, s = neighbor-mixture margin of own top class vs best rival |
+| `agree_scale` | m > delta * exp(-alpha (2a - 1)), a = weighted share of neighbors agreeing with own top class |
+| `agree_gate` | m > delta, or m > beta * delta when a >= tau |
+| `agree_strict` | stricter threshold when neighbors disagree |
+| `fuse_own` | decide on (1 - lam) p_i + lam Q_i (must keep own top class); predict with own estimate |
+| `fuse` (lin / poe) | decide and predict with the neighbor-fused estimate |
+
+Neighbor weights: uniform, GCN normalization, input-feature or angle cosine
+similarity, optionally times neighbor confidence, shots so far, or prediction
+similarity; optional 2-hop neighbors and training-node labels.
+
+## Results
+
+Test accuracy, mean over 5 seeds (repetitions averaged within seed first).
+
+### 1. Baseline and repository-style adaptive shots
+
+| | Cora acc (%) | Cora avg shots | CiteSeer acc (%) | CiteSeer avg shots |
+|---|---|---|---|---|
+| Analytic (infinite shots) | 79.6 ± 0.8 | - | 66.8 ± 1.3 | - |
+| Fixed-128 | 75.5 | 128 | 61.6 | 128 |
+| Fixed-256 | 77.6 | 256 | 64.2 | 256 |
+| Fixed-512 | 78.7 | 512 | 65.5 | 512 |
+| Fixed-1024 | 79.2 | 1024 | 66.1 | 1024 |
+| AS-VQC-90 | 79.1 | 339 | 66.1 | 502 |
+| AS-VQC-95 | 79.2 | 387 | 66.1 | 566 |
+| Budget-shuffled AS-95 | 77.0 | 387 | 64.4 | 566 |
+
+AS-95 matches Fixed-1024 with 38% (Cora) / 55% (CiteSeer) of the shots; the
+budget-shuffled control loses ~2%p, so the allocation itself matters.
+
+### 2. Neighbor-aware policies vs AS (confirmation run)
+
+Accuracy gain over AS at matched budgets (%p, averaged over the 6 AS budgets;
+SD over seeds). Net shot saving = share of AS's budget saved while matching AS
+accuracy, minus AS's own value under the same procedure (3-5%). Prediction is
+the node's own estimate for all rows except the last two.
+
+| Policy | Cora gain | CiteSeer gain | Seeds > 0 | Net shot saving (Cora / CiteSeer) | Rewired-neighbor gain |
+|---|---|---|---|---|---|
+| evidence (GCN weights, lam=2) | +0.48 ± 0.18 | +0.32 ± 0.20 | 5/5, 5/5 | 42% / 52% | -0.57 / -0.79 |
+| fuse_own (pred. similarity, lam=0.8) | +0.48 ± 0.19 | +0.34 ± 0.22 | 5/5, 5/5 | 41% / 51% | -0.95 / -0.94 |
+| agree_scale (confidence, alpha=2) | +0.35 ± 0.18 | +0.22 ± 0.16 | 5/5, 5/5 | 43% / 49% | -0.50 / -0.88 |
+| agree_gate (beta=0.1, tau=0.75) | +0.31 ± 0.14 | +0.24 ± 0.17 | 5/5, 5/5 | 34% / 45% | -0.09 / -0.32 |
+| fuse lin (GCN weights, lam=0.5) | +1.91 ± 0.47 | +1.15 ± 0.50 | 5/5, 5/5 | - | -11.6 / -12.5 |
+| AS + post-hoc fusion (same fusion) | +1.59 ± 0.41 | +0.95 ± 0.33 | 5/5, 5/5 | - | - |
+
+* Gains hold on every seed, with higher agreement with the analytic decision as
+  well, and turn negative with randomly rewired neighbors: they come from the
+  real graph (homophily), not from the shape of the rule. The degree-only
+  control gives no gain and was dropped after screening, as was agree_strict.
+* At low budgets the effect is largest: evidence reaches 79.6% on Cora at
+  ~200 average shots (AS 77.7%, Fixed-1024 79.1%) and 66.3% on CiteSeer at ~300
+  (AS 65.0%, Fixed-1024 66.0%), same measurement streams.
+* Training-node labels, weight variants and 2-hop neighbors change little.
+* Fusing neighbor predictions gives the largest accuracy, but most of it is
+  post-hoc smoothing (AS + the same fusion); neighbor-aware stopping adds
+  +0.2-0.3%p on top.
+
+Full table: `artifacts/neighbor_study/final/report_test.csv`.
+
+**Interpretation caveat.** evidence stops a node early when its neighbors
+support its current top class and keeps measuring while they disagree, until
+its own estimate agrees with them or reaches 1024 shots. Part of the accuracy
+gain is therefore a bias toward neighbor-consistent answers through optional
+stopping, not only shot savings. Heterophilous nodes pay for it: they use the
+most shots and can stop on a neighbor-supported class after a noisy round.
+Shot savings are large partly because the AS accuracy curve is flat near its
+plateau; read them together with the accuracy-vs-shots curves
+(`python -m src.plot_neighbor_study`).
+
+### 3. Readout variants
+
+`model.readout: zexp` (default) measures `<Z_i>` on C wires (2^C outcomes).
+`model.readout: basis` maps class c to basis state |c> of the last
+ceil(log2 C) wires (3 wires, 8 outcomes), either through the MLP head
+(`config/readout_basis_head.yaml`) or directly as P(|c>) renormalized over the C
+valid states (`config/readout_basis_direct.yaml`).
+
+Basis readout is worse at every shot budget (same hyperparameters, which were
+also the best for basis in a validation sweep). Analytic test accuracy Cora 76.4
+/ 72.2 (head / direct) vs 79.6, CiteSeer 64.1 / 63.4 vs 66.8; zexp at 128 shots
+already matches basis+head at 1024 on Cora, and AS saves no more shots with the
+smaller outcome space.
+
+### Reference points and scope
+
+* A plain 2-layer GCN (hidden 16, no quantum bottleneck) reaches about 82%
+  (Cora) / 71% (CiteSeer) in this pipeline with no shots; a classical layer of
+  the same shape in place of the VQC performed on par with it in early tuning.
+  The study is about measurement cost given a VQC, not quantum advantage.
+* Synchronous rounds assume batch (transductive) inference and need up to 4
+  measure-decide round trips instead of 1.
+
+## Usage
+
+```bash
+./run_baseline.sh         # train -> fixed-shot -> repository AS -> aggregate
+./run_neighbor_study.sh   # screening -> selection -> confirmation (needs trained models)
+python -m src.plot_neighbor_study   # accuracy-vs-shots and shot-saving figure
+
+# individual steps
+python -m src.train --config config/baseline.yaml --all
+python -m src.finite_shots --config config/baseline.yaml --all
+python -m src.adaptive_shots --config config/baseline.yaml --all
+python -m src.aggregate --config config/baseline.yaml
+python -m src.neighbor_study {run,select,analyze} --phase {screen,final} [--dataset cora --seed 0]
+```
+
+Add `--config config/readout_basis_head.yaml` (or `_direct`) for the readout
+variants; their outputs go to `artifacts/readout_basis_*`. Optional controls
+(add to `runs` in the config): `encoders: [gcn, mlp]` for a no-graph encoder,
+`classifiers: [quantum, classical]` for a classical readout with the same
+bounded output.
+
+To run the source repository with PennyLane 0.45.1, replace `qml.DeviceError`
+with `qml.exceptions.DeviceError` in its `src/qnn_model.py`.
+
+## Code
+
+| File | Role |
+|---|---|
+| `src/common.py` | config, Planetoid loading, output paths, job list |
+| `src/models.py` | GCN/MLP encoder, VQC readout (zexp / basis), head |
+| `src/train.py` | analytic training, checkpoint selection |
+| `src/finite_shots.py` | exact readout distribution, fixed-shot evaluation |
+| `src/shot_sim.py` | shared stage-wise shot simulation and validation calibration |
+| `src/policies.py` | all stopping / fusion policies and neighbor weighting |
+| `src/adaptive_shots.py` | repository-style AS evaluation |
+| `src/neighbor_study.py` | policy grid, screening, selection, matched-budget analysis, report |
+| `src/aggregate.py` | mean/SD across seeds |
+| `src/plot_neighbor_study.py` | figure |
+
+## Outputs
+
+Kept in version control (`.gitignore`): trained checkpoints, seed-level
+summaries and the final report. Everything else is regenerable.
+
+| Path | Content |
+|---|---|
+| `artifacts/models/<dataset>/gcn_quantum/seed_<s>/` | `model.pt`, `analytic_outputs.npz` (val/test probabilities, node indices, degrees), `model_info.json`, `train_history.json` |
+| `artifacts/summary/` | mean/SD across seeds: analytic, fixed-shot and AS results |
+| `artifacts/neighbor_study/selected_policies.json` | candidates selected in screening (input of the confirmation run) |
+| `artifacts/neighbor_study/final/report_test.csv` | final neighbor-policy report |
+| `artifacts/finite_shots/`, `artifacts/adaptive_shots/` | per-seed realizations, calibration margins, per-node flip rates and readout distributions (regenerable) |
+| `artifacts/neighbor_study/{screen,final}/` | per-repetition rows and matched-budget gains (regenerable, ~70MB) |

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+
+# Planetoid data is downloaded automatically on first use.
+data/
+
+# Artifacts are regenerable; only trained checkpoints and final result tables are kept.
+artifacts/*
+!artifacts/models/
+!artifacts/summary/
+!artifacts/neighbor_study/
+artifacts/neighbor_study/*
+!artifacts/neighbor_study/selected_policies.json
+!artifacts/neighbor_study/final/
+artifacts/neighbor_study/final/*
+!artifacts/neighbor_study/final/report_test.csv
