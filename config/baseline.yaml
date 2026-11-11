@@ -71,6 +71,13 @@ experiment:
   # confirmation use different measurement random streams.
   neighbor_study:
     output_dir: "artifacts/neighbor_study"
+    # Policy simulation engine: torch (batched, GPU if available; matches the numpy
+    # engine row for row) or numpy (original CPU implementation).
+    engine: torch
+    device: auto
+    batch: 64
+    # Families not carried to confirmation (decided from screening: no gain / smallest gain).
+    drop_families: [degree, agree_strict]
     screen:
       seeds: [0, 1]
       reps: 4

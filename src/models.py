@@ -24,6 +24,8 @@ from torch import nn
 import torch.nn.functional as F
 from torch_geometric.nn import GCNConv
 
+from .common import model_cfg
+
 
 class GCNEncoder(nn.Module):
     def __init__(self, in_dim: int, hidden: int, out_dim: int, dropout: float) -> None:
@@ -159,7 +161,11 @@ class QuantumReadout(nn.Module):
         raise RuntimeError(f"Unexpected TorchLayer output shape {tuple(raw.shape)}; expected (B={B}, k={k}).")
 
     def forward(self, angles: torch.Tensor) -> torch.Tensor:
-        return self._normalize_shape(self.qlayer(angles), int(angles.shape[0])).to(angles.dtype)
+        # default.qubit allocates its initial state with torch's default device;
+        # make that the inputs' device so GPU inputs simulate on the GPU.
+        with torch.device(angles.device):
+            raw = self.qlayer(angles)
+        return self._normalize_shape(raw, int(angles.shape[0])).to(angles.dtype)
 
 
 class ClassicalReadout(nn.Module):
@@ -269,8 +275,9 @@ class GraphQNN(nn.Module):
         }
 
 
-def build_model(cfg: Dict, in_dim: int, n_classes: int, encoder: str, classifier: str) -> GraphQNN:
-    m = cfg["model"]
+def build_model(cfg: Dict, in_dim: int, n_classes: int, encoder: str, classifier: str,
+                dataset: Optional[str] = None) -> GraphQNN:
+    m = model_cfg(cfg, dataset) if dataset is not None else cfg["model"]
     return GraphQNN(
         in_dim=in_dim,
         n_classes=n_classes,

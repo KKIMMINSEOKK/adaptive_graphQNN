@@ -23,7 +23,17 @@ conda create -n qiskit python=3.13 && conda activate qiskit   # tested: Python 3
 pip install -r requirements.txt
 ```
 
-Planetoid data (public split) is downloaded to `data/planetoid/` on first use.
+Datasets are downloaded on first use: Cora/CiteSeer (Planetoid public split) to
+`data/planetoid/` (`config/baseline.yaml`), Actor and Amazon-ratings (10 official
+50/25/25 splits; seed s uses split s) to `data/graphs/` (`config/heterophily.yaml`).
+
+**Compute.** Each process uses `GQNN_THREADS` torch/BLAS threads (default 1);
+the run scripts default to 3 CPU threads in total. Training runs on the device in
+`model.device` (`cpu` for Cora/CiteSeer, `cuda` for the heterophilous graphs,
+whose 50% training splits make CPU training slow). Policy simulation uses
+`neighbor_study.engine: torch` (batched, GPU when available, `device: auto`);
+`engine: numpy` is the original CPU implementation and gives the same rows.
+Select the GPU with `CUDA_VISIBLE_DEVICES`.
 
 ## Model
 
@@ -165,6 +175,53 @@ also the best for basis in a validation sweep). Analytic test accuracy Cora 76.4
 already matches basis+head at 1024 on Cora, and AS saves no more shots with the
 smaller outcome space.
 
+### 4. Heterophilous graphs (Actor, Amazon-ratings)
+
+`config/heterophily.yaml`: same model and protocol; validation-selected
+per-dataset training (Actor lr 0.05, dropout 0.5, 200 epochs; Amazon-ratings lr
+0.01, dropout 0.5, 400 epochs), compact screening grid (~220 configurations,
+seeds 0-1), every policy family carried to confirmation (5 seeds, 20 reps).
+
+Graph statistics (test nodes, mean over seeds; "own vs neighbors" = analytic
+prediction equals the argmax of the measured neighbors' mean prediction):
+
+| | Adjusted homophily | Neighbor predictions agree | Own vs neighbors | Analytic acc | Mean margin |
+|---|---|---|---|---|---|
+| Cora | 0.77 | 84% | 90% | 79.6% | 0.62 |
+| CiteSeer | 0.67 | 88% | 91% | 66.8% | 0.46 |
+| Amazon-ratings | 0.14 | 81% | 85% | 46.3% | 0.18 |
+| Actor | 0.01 | 57% | 65% | 29.1% | 0.10 |
+
+Shot behaviour: Amazon-ratings is shot-starved (Fixed-128 37.5%, Fixed-1024
+43.9%; 22% of decisions still differ from analytic at 1024 shots) and AS saves
+little (AS-95 uses 975 shots on average). On Actor accuracy hardly depends on
+shots (Fixed-128 28.6%, Fixed-1024 28.9%).
+
+Accuracy gain over AS at matched budgets (%p, own-prediction rules, seeds > 0):
+
+| Policy | Amazon-ratings | Actor |
+|---|---|---|
+| evidence | +0.12 (5/5); with training labels +0.18 (5/5) | -0.01 (2/5) |
+| fuse_own | +0.12 (5/5); with labels +0.18 (5/5) | -0.01 (2/5); with labels +0.05 (3/5) |
+| agree_scale | +0.08 (5/5); with labels +0.15 (5/5) | -0.04 (2/5) |
+| rewired-neighbor controls | -0.09 to -0.24 | about 0 |
+
+* Amazon-ratings: small but consistent gains that vanish with rewired
+  neighbors. evidence peaks at 44.1% with ~740 average shots and the label
+  variant of fuse_own at 44.4% with ~580, above AS / Fixed-1024 (44.0% / 43.9%).
+  Label homophily is weak, but GCN-smoothed neighbor predictions still agree
+  (81%), which is the signal the policies use.
+* Actor: no gain; signs vary across seeds. 45% of test nodes have no measured
+  neighbor (all neighbors are training nodes), and shots barely change accuracy.
+  Its shot-saving numbers are noise (the AS curve is flat) and are not reported.
+* Fusion: Amazon-ratings +0.6 to +1.1%p, mostly post-hoc smoothing
+  (+0.06 to +0.12%p from neighbor-aware stopping); Actor -0.02 to -1.1%p.
+
+Overall the gain of neighbor-aware stopping orders with neighbor informativeness:
+Cora > CiteSeer > Amazon-ratings > Actor. Full table:
+`artifacts/heterophily/neighbor_study/final/report_test.csv`; statistics:
+`artifacts/heterophily/summary/graph_stats.csv`.
+
 ### Reference points and scope
 
 * A plain 2-layer GCN (hidden 16, no quantum bottleneck) reaches about 82%
@@ -187,7 +244,14 @@ python -m src.finite_shots --config config/baseline.yaml --all
 python -m src.adaptive_shots --config config/baseline.yaml --all
 python -m src.aggregate --config config/baseline.yaml
 python -m src.neighbor_study {run,select,analyze} --phase {screen,final} [--dataset cora --seed 0]
+
+# heterophilous graphs (GPU training and policy simulation)
+CUDA_VISIBLE_DEVICES=0 ./run_baseline.sh config/heterophily.yaml
+CUDA_VISIBLE_DEVICES=0 ./run_neighbor_study.sh config/heterophily.yaml
 ```
+
+`run_baseline.sh` uses one process with 3 threads, `run_neighbor_study.sh` 3
+processes with 1 thread each (`JOBS`, `GQNN_THREADS` override).
 
 Add `--config config/readout_basis_head.yaml` (or `_direct`) for the readout
 variants; their outputs go to `artifacts/readout_basis_*`. Optional controls
@@ -202,12 +266,13 @@ with `qml.exceptions.DeviceError` in its `src/qnn_model.py`.
 
 | File | Role |
 |---|---|
-| `src/common.py` | config, Planetoid loading, output paths, job list |
+| `src/common.py` | config (incl. per-dataset model overrides), dataset loading and splits, thread limit, output paths, job list |
 | `src/models.py` | GCN/MLP encoder, VQC readout (zexp / basis), head |
 | `src/train.py` | analytic training, checkpoint selection |
 | `src/finite_shots.py` | exact readout distribution, fixed-shot evaluation |
 | `src/shot_sim.py` | shared stage-wise shot simulation and validation calibration |
-| `src/policies.py` | all stopping / fusion policies and neighbor weighting |
+| `src/policies.py` | all stopping / fusion policies and neighbor weighting (numpy engine) |
+| `src/policies_torch.py` | the same policies, batched over budget knobs and repetitions (torch / GPU engine) |
 | `src/adaptive_shots.py` | repository-style AS evaluation |
 | `src/neighbor_study.py` | policy grid, screening, selection, matched-budget analysis, report |
 | `src/aggregate.py` | mean/SD across seeds |
@@ -226,3 +291,4 @@ summaries and the final report. Everything else is regenerable.
 | `artifacts/neighbor_study/final/report_test.csv` | final neighbor-policy report |
 | `artifacts/finite_shots/`, `artifacts/adaptive_shots/` | per-seed realizations, calibration margins, per-node flip rates and readout distributions (regenerable) |
 | `artifacts/neighbor_study/{screen,final}/` | per-repetition rows and matched-budget gains (regenerable, ~70MB) |
+| `artifacts/heterophily/...` | same layout for `config/heterophily.yaml` (checkpoints, summaries incl. `graph_stats.csv`, selection, final report kept) |

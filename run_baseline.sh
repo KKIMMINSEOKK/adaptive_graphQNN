@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 CONFIG="${1:-config/baseline.yaml}"
 PYTHON="${PYTHON:-python}"
+export GQNN_THREADS="${GQNN_THREADS:-3}" OMP_NUM_THREADS="${GQNN_THREADS:-3}"  # single process, 3 threads
 
 echo "[pipeline] [1/4] Training models (analytic readout)..."
 "$PYTHON" -m src.train --config "$CONFIG" --all

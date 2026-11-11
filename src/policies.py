@@ -233,9 +233,12 @@ def stop_decision(pol: Policy, g: NeighborGraph, est: np.ndarray, stage_of: np.n
         a, has = g.agreement(pol, est, stage_of)
         if r == "agree_scale":
             return m > delta * np.exp(-pol.alpha * (2 * a - 1))
+        # Small tolerance: a is a weighted vote share, so tau = 1 ("all neighbors
+        # agree") must not depend on floating-point summation order.
+        agree = a >= pol.tau - 1e-9
         if r == "agree_gate":
-            return (m > delta) | ((a >= pol.tau) & has & (m > pol.beta * delta))
-        return ((m > delta) & ((a >= pol.tau) | ~has)) | (m > pol.beta * delta)
+            return (m > delta) | (agree & has & (m > pol.beta * delta))
+        return ((m > delta) & (agree | ~has)) | (m > pol.beta * delta)
     if r == "evidence":
         return m + pol.lam * g.evidence(pol, est, stage_of) > delta
     if r in ("fuse", "fuse_own"):

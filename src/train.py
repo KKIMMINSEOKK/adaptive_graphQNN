@@ -12,7 +12,6 @@ import argparse
 import json
 import os
 import time
-from copy import deepcopy
 from typing import Dict
 
 import numpy as np
@@ -20,14 +19,15 @@ import torch
 import torch.nn.functional as F
 from sklearn.metrics import accuracy_score, f1_score
 
-from .common import jobs, load_config, load_dataset, model_dir, set_seed, split_indices
+from .common import (DATASETS, jobs, limit_threads, load_config, load_dataset, model_cfg, model_dir, set_seed,
+                     split_indices)
 from .models import build_model
 
 
 @torch.no_grad()
-def predict(model, data, idx: torch.Tensor) -> np.ndarray:
+def predict(model, x: torch.Tensor, edge_index: torch.Tensor, idx: torch.Tensor) -> np.ndarray:
     model.eval()
-    return torch.exp(model(data.x, data.edge_index, idx)).cpu().numpy().astype(np.float64)
+    return torch.exp(model(x, edge_index, idx)).cpu().numpy().astype(np.float64)
 
 
 def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int, overwrite: bool = False) -> None:
@@ -40,13 +40,20 @@ def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int,
         return
     os.makedirs(odir, exist_ok=True)
 
-    data, n_classes = load_dataset(cfg, dataset)
+    data, n_classes = load_dataset(cfg, dataset, seed)
     idx = split_indices(data)
     y = data.y
 
-    mcfg = cfg["model"]
+    mcfg = model_cfg(cfg, dataset)
     set_seed(seed)
-    model = build_model(cfg, data.num_features, n_classes, encoder, classifier)
+    model = build_model(cfg, data.num_features, n_classes, encoder, classifier, dataset)
+    # model.device: "cpu" (default) or e.g. "cuda"; default.qubit + backprop then
+    # simulates the broadcasted statevectors on that device.
+    device = torch.device(str(mcfg.get("device", "cpu")))
+    model = model.to(device)
+    x, edge_index = data.x.to(device), data.edge_index.to(device)
+    idx_d = {k: v.to(device) for k, v in idx.items()}
+    y_train = y[idx["train"]].to(device)
     # L2 on encoder only by default: decaying PQC rotation angles toward 0 is not
     # a meaningful complexity penalty.
     wd = float(mcfg["weight_decay"])
@@ -70,14 +77,14 @@ def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int,
         t0 = time.perf_counter()
         model.train()
         opt.zero_grad(set_to_none=True)
-        lp = model(data.x, data.edge_index, idx["train"])
-        loss = F.nll_loss(lp, y[idx["train"]])
+        lp = model(x, edge_index, idx_d["train"])
+        loss = F.nll_loss(lp, y_train)
         loss.backward()
         if grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         opt.step()
 
-        pva = predict(model, data, idx["val"])
+        pva = predict(model, x, edge_index, idx_d["val"])
         val_acc = float(accuracy_score(y[idx["val"]].numpy(), pva.argmax(1)))
         val_loss = float(F.nll_loss(torch.log(torch.tensor(pva).clamp_min(1e-12)), y[idx["val"]]).item())
         dt = time.perf_counter() - t0
@@ -88,7 +95,8 @@ def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int,
         # until neither validation accuracy nor validation loss has improved for
         # `patience` epochs, so a lucky majority-class epoch cannot end training.
         if val_acc > best_acc:
-            best_acc, best_epoch, best_state = val_acc, ep, deepcopy(model.state_dict())
+            best_acc, best_epoch = val_acc, ep
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             last_improve = ep
         if val_loss < best_loss:
             best_loss, last_improve = val_loss, ep
@@ -101,8 +109,8 @@ def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int,
     model.load_state_dict(best_state)
     torch.save(best_state, weights_path)
 
-    pva = predict(model, data, idx["val"])
-    pte = predict(model, data, idx["test"])
+    pva = predict(model, x, edge_index, idx_d["val"])
+    pte = predict(model, x, edge_index, idx_d["test"])
     yva, yte = y[idx["val"]].numpy(), y[idx["test"]].numpy()
     deg = data.node_degree.numpy()
     np.savez(
@@ -134,14 +142,14 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config/baseline.yaml")
     ap.add_argument("--all", action="store_true")
-    ap.add_argument("--dataset", choices=["cora", "citeseer"])
+    ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--encoder", choices=["gcn", "mlp"])
     ap.add_argument("--classifier", choices=["quantum", "classical"])
     ap.add_argument("--seed", type=int)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
     cfg = load_config(args.config)
-    torch.set_num_threads(max(1, min(8, os.cpu_count() or 1)))
+    limit_threads()
     if args.all:
         for dataset, encoder, classifier, seed in jobs(cfg):
             train_one(cfg, dataset, encoder, classifier, seed, overwrite=args.overwrite)

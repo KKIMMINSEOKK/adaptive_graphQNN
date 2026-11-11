@@ -23,7 +23,7 @@ from typing import Dict, List
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score
 
-from .common import jobs, load_config, run_name
+from .common import DATASETS, jobs, limit_threads, load_config, run_name
 from .finite_shots import stable_code
 from .policies import NeighborGraph, Policy, run_policy
 from .shot_sim import calibration_errors, deltas_for, load_context, pool_estimates
@@ -121,11 +121,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config/baseline.yaml")
     ap.add_argument("--all", action="store_true")
-    ap.add_argument("--dataset", choices=["cora", "citeseer"])
+    ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--encoder", choices=["gcn", "mlp"], default="gcn")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
+    limit_threads()
     cfg = load_config(args.config)
     if args.all:
         for dataset, encoder, _, seed in jobs(cfg, classifiers=["quantum"]):

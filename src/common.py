@@ -9,16 +9,37 @@ import numpy as np
 import torch
 import yaml
 from torch_geometric.data import Data
-from torch_geometric.datasets import Planetoid
+from torch_geometric.datasets import Actor, HeterophilousGraphDataset, Planetoid
 from torch_geometric.transforms import NormalizeFeatures
 from torch_geometric.utils import degree
 
-DATASET_NAMES = {"cora": "Cora", "citeseer": "CiteSeer"}
+# name -> loader(root, transform). Planetoid uses its single public split; the
+# heterophilous benchmarks ship 10 fixed splits (masks of shape (N, 10)).
+DATASETS = {
+    "cora": lambda root, t: Planetoid(root, "Cora", split="public", transform=t),
+    "citeseer": lambda root, t: Planetoid(root, "CiteSeer", split="public", transform=t),
+    "actor": lambda root, t: Actor(os.path.join(root, "Actor"), transform=t),
+    "amazon_ratings": lambda root, t: HeterophilousGraphDataset(root, "Amazon-ratings", transform=t),
+}
 
 
 def load_config(path: str) -> Dict:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)["experiment"]
+
+
+def limit_threads() -> int:
+    """Cap torch and BLAS threads per process (env GQNN_THREADS, default 1).
+
+    The run scripts parallelize over processes; keep processes x threads within
+    the CPU budget of the shared machine.
+    """
+    from threadpoolctl import threadpool_limits
+
+    n = max(1, int(os.environ.get("GQNN_THREADS", "1")))
+    torch.set_num_threads(n)
+    threadpool_limits(n)
+    return n
 
 
 def set_seed(seed: int) -> None:
@@ -27,12 +48,27 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-def load_dataset(cfg: Dict, name: str) -> Tuple[Data, int]:
-    """Load a Planetoid dataset with its public train/val/test masks."""
+def model_cfg(cfg: Dict, dataset: str) -> Dict:
+    """cfg["model"] with optional per-dataset overrides (model.per_dataset.<name>)."""
+    m = {k: v for k, v in cfg["model"].items() if k != "per_dataset"}
+    m.update((cfg["model"].get("per_dataset") or {}).get(dataset, {}))
+    return m
+
+
+def load_dataset(cfg: Dict, name: str, seed: int = 0) -> Tuple[Data, int]:
+    """Load a dataset with its official train/val/test masks.
+
+    Datasets with several fixed splits use split `seed % n_splits`, so training
+    seed s is paired with official split s.
+    """
     dcfg = cfg["data"]
     transform = NormalizeFeatures() if bool(dcfg.get("normalize_features", True)) else None
-    ds = Planetoid(str(dcfg["root"]), DATASET_NAMES[name], split="public", transform=transform)
+    ds = DATASETS[name](str(dcfg["root"]), transform)
     data = ds[0]
+    if data.train_mask.dim() == 2:
+        split = int(seed) % data.train_mask.size(1)
+        for key in ("train_mask", "val_mask", "test_mask"):
+            data[key] = data[key][:, split]
     data.node_degree = degree(data.edge_index[1], num_nodes=data.num_nodes)
     return data, int(ds.num_classes)
 

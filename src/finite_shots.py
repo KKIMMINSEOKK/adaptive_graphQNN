@@ -25,7 +25,7 @@ import pennylane as qml
 import torch
 from sklearn.metrics import accuracy_score, f1_score
 
-from .common import jobs, load_config, load_dataset, model_dir, shots_dir
+from .common import DATASETS, jobs, limit_threads, load_config, load_dataset, model_dir, shots_dir
 from .models import GraphQNN, apply_ansatz, build_model
 
 
@@ -97,8 +97,8 @@ def evaluate_one(cfg: Dict, dataset: str, encoder: str, seed: int, overwrite: bo
         raise FileNotFoundError(f"Missing trained model for {tag}; run src.train first")
     os.makedirs(odir, exist_ok=True)
 
-    data, n_classes = load_dataset(cfg, dataset)
-    model = build_model(cfg, data.num_features, n_classes, encoder, "quantum")
+    data, n_classes = load_dataset(cfg, dataset, seed)
+    model = build_model(cfg, data.num_features, n_classes, encoder, "quantum", dataset)
     model.load_state_dict(safe_load(weights_path))
     model.eval()
     ad = np.load(analytic_path)
@@ -168,11 +168,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="config/baseline.yaml")
     ap.add_argument("--all", action="store_true")
-    ap.add_argument("--dataset", choices=["cora", "citeseer"])
+    ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--encoder", choices=["gcn", "mlp"])
     ap.add_argument("--seed", type=int)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
+    limit_threads()
     cfg = load_config(args.config)
     if args.all:
         if "quantum" not in cfg["runs"]["classifiers"]:

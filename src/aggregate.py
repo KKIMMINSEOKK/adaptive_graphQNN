@@ -50,18 +50,18 @@ def main() -> None:
 
     csvs = sorted(glob.glob(os.path.join(str(cfg["finite_shots"]["output_dir"]), "*", "*", "seed_*", "realizations.csv")))
     if not csvs:
-        print("[aggregate] No finite-shot realizations found; skipping shot summary")
-        return
-    real = pd.concat([pd.read_csv(p) for p in csvs], ignore_index=True)
-    keys = ["Dataset", "Encoder", "Policy", "AverageShots"]
-    seed_level = real.groupby(keys + ["TrainingSeed"], sort=False)[SHOT_METRICS].mean().reset_index()
-    seed_level.to_csv(os.path.join(odir, "finite_shot_seed_level.csv"), index=False)
-    shots = mean_sd(seed_level, keys, SHOT_METRICS)
-    shots.to_csv(os.path.join(odir, "finite_shot_summary.csv"), index=False)
+        print("[aggregate] No finite-shot realizations found; skipping fixed-shot summary")
+    else:
+        real = pd.concat([pd.read_csv(p) for p in csvs], ignore_index=True)
+        keys = ["Dataset", "Encoder", "Policy", "AverageShots"]
+        seed_level = real.groupby(keys + ["TrainingSeed"], sort=False)[SHOT_METRICS].mean().reset_index()
+        seed_level.to_csv(os.path.join(odir, "finite_shot_seed_level.csv"), index=False)
+        shots = mean_sd(seed_level, keys, SHOT_METRICS)
+        shots.to_csv(os.path.join(odir, "finite_shot_summary.csv"), index=False)
 
-    cols = keys + ["n_seeds", "Accuracy_mean", "Accuracy_sd", "DecisionDisagreement_mean", "ProbabilityTV_mean"]
-    print("\n[aggregate] Fixed-shot test performance of quantum classifiers (mean/SD over seeds)")
-    print(shots[cols].round(4).to_string(index=False))
+        cols = keys + ["n_seeds", "Accuracy_mean", "Accuracy_sd", "DecisionDisagreement_mean", "ProbabilityTV_mean"]
+        print("\n[aggregate] Fixed-shot test performance of quantum classifiers (mean/SD over seeds)")
+        print(shots[cols].round(4).to_string(index=False))
 
     acsvs = sorted(glob.glob(os.path.join(str(cfg["adaptive_shots"]["output_dir"]), "*", "*", "seed_*", "realizations.csv")))
     if acsvs:

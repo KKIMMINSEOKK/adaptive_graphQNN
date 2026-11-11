@@ -1,0 +1,100 @@
+# Heterophilous benchmarks. Seed s uses official split s (50/25/25 train/val/test).
+# Raw features (Amazon-ratings has signed word embeddings, so no row normalization).
+# per_dataset overrides chosen on validation accuracy (seed 0, short runs):
+#   actor peaks within ~20-80 epochs; amazon_ratings still improving at 150 epochs.
+# neighbor_study: compact screening grid (~220 configs); all families confirmed.
+experiment:
+  title: GNN + Quantum Classifier on heterophilous graphs (Actor, Amazon-ratings)
+  data:
+    root: data/graphs
+    datasets:
+    - actor
+    - amazon_ratings
+    normalize_features: false
+  runs:
+    encoders:
+    - gcn
+    classifiers:
+    - quantum
+    seeds:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+  model:
+    device: cuda
+    hidden: 64
+    dropout: 0.8
+    n_qubits: 8
+    n_layers: 2
+    angle_scale: 3.141592653589793
+    use_head: true
+    head_hidden: 32
+    pl_device: default.qubit
+    diff_method: backprop
+    epochs: 500
+    patience: 500
+    lr: 0.05
+    weight_decay: 0.0005
+    weight_decay_scope: encoder
+    grad_clip_norm: 0.0
+    output_dir: artifacts/heterophily/models
+    per_dataset:
+      actor:
+        lr: 0.05
+        dropout: 0.5
+        epochs: 200
+      amazon_ratings:
+        lr: 0.01
+        dropout: 0.5
+        epochs: 400
+  finite_shots:
+    shots:
+    - 128
+    - 256
+    - 512
+    - 1024
+    measurement_reps: 10
+    random_seed_base: 91000
+    reconstruction_tolerance: 0.0001
+    output_dir: artifacts/heterophily/finite_shots
+  adaptive_shots:
+    stages:
+    - 128
+    - 256
+    - 512
+    - 1024
+    measurement_reps: 10
+    calibration_reps: 20
+    calibration_quantiles:
+    - 0.9
+    - 0.95
+    - 0.99
+    primary_quantile: 0.95
+    random_seed_base: 73000
+    output_dir: artifacts/heterophily/adaptive_shots
+  neighbor_study:
+    output_dir: artifacts/heterophily/neighbor_study
+    screen:
+      seeds:
+      - 0
+      - 1
+      reps: 4
+      random_seed_base: 120000
+      grid: compact
+    final:
+      seeds:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      reps: 20
+      random_seed_base: 340000
+    drop_families: []
+    engine: torch
+    device: auto
+    batch: 64
+  aggregation:
+    output_dir: artifacts/heterophily/summary

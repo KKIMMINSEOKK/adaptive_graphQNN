@@ -26,9 +26,11 @@ from typing import Dict, List
 
 import numpy as np
 import pandas as pd
+import torch
 
-from .common import load_config
+from .common import DATASETS, limit_threads, load_config
 from .policies import NeighborGraph, Policy, analytic_prediction, run_policy
+from .policies_torch import DTYPE, TorchNeighborGraph, run_policy_batch
 from .shot_sim import calibration_errors, deltas_for, load_context, pool_estimates
 
 # Budget knob: q <= 1 is the calibration quantile; q > 1 scales the 0.999 quantile.
@@ -72,6 +74,34 @@ def screening_grid() -> List[Policy]:
     return list(dict.fromkeys(pols))
 
 
+W_COMPACT = ["uni", "gcn", "emb", "uni*conf", "emb*conf", "uni*bhat"]
+
+
+def compact_grid() -> List[Policy]:
+    """~220 configurations covering every family of screening_grid() with
+    representative weights and strengths (for large graphs / small CPU budgets)."""
+    pols: List[Policy] = [Policy("as")] + [Policy("degree", alpha=a) for a in (-1.0, -0.5, 0.5, 1.0)]
+    for lab in (False, True):
+        pols += [Policy("agree_scale", w, alpha=a, labels=lab) for w, a in itertools.product(W_COMPACT, (0.5, 1.0, 2.0, 4.0))]
+        pols += [Policy("agree_gate", w, tau=t, beta=b, labels=lab)
+                 for w, t, b in itertools.product(("uni", "uni*conf", "emb*conf"), (0.5, 0.75), (0.1, 0.25))]
+        pols += [Policy("agree_strict", w, tau=t, beta=b, labels=lab)
+                 for w, t, b in itertools.product(("uni", "uni*conf", "emb*conf"), (0.5, 0.75), (1.5, 2.5))]
+        pols += [Policy("evidence", w, lam=l, labels=lab) for w, l in itertools.product(W_COMPACT, (0.5, 1.0, 2.0, 3.0))]
+        for w, l in itertools.product(("uni", "gcn", "uni*bhat"), (0.2, 0.35, 0.5)):
+            pols += [Policy("fuse", w, lam=l, fuse="lin", labels=lab), Policy("as", w, lam=l, fuse="lin", labels=lab)]
+        for w, l in itertools.product(("emb", "uni*bhat"), (0.5, 1.0)):
+            pols += [Policy("fuse", w, lam=l, fuse="poe", labels=lab), Policy("as", w, lam=l, fuse="poe", labels=lab)]
+        pols += [Policy("fuse_own", w, lam=l, fuse="none", labels=lab)
+                 for w, l in itertools.product(("uni", "uni*bhat", "emb*conf"), (0.5, 0.8))]
+    pols += [Policy("agree_scale", "uni", alpha=1.0, hops=2), Policy("evidence", "uni", lam=1.0, hops=2),
+             Policy("fuse", "uni", lam=0.35, fuse="lin", hops=2), Policy("as", "uni", lam=0.35, fuse="lin", hops=2)]
+    return list(dict.fromkeys(pols))
+
+
+GRIDS = {"full": screening_grid, "compact": compact_grid}
+
+
 def fixed_controls(pols: List[Policy], K: int) -> List[Policy]:
     """Fixed-shot policies (plain and with every fusion used by `pols`)."""
     out = [Policy("fixed", fixed_stage=k) for k in range(K)]
@@ -80,6 +110,55 @@ def fixed_controls(pols: List[Policy], K: int) -> List[Policy]:
             out += [Policy("fixed", p.weights, lam=p.lam, fuse=p.fuse, labels=p.labels, hops=p.hops, fixed_stage=k)
                     for k in range(K)]
     return list(dict.fromkeys(out))
+
+
+def simulate_torch(g: NeighborGraph, P_all: np.ndarray, deltas: Dict[float, np.ndarray], q_pols: List[Policy],
+                   f_pols: List[Policy], st: np.ndarray, ya: np.ndarray, dataset: str, seed: int,
+                   device: torch.device, batch: int) -> List[Dict]:
+    """Same rows as the numpy loop in simulate(), computed in batches of
+    (q, repetition) pairs with the torch engine (policies_torch)."""
+    tg = TorchNeighborGraph(g, device)
+    ctx = g.ctx
+    reps = P_all.shape[0]
+    P_dev = torch.as_tensor(P_all, dtype=DTYPE, device=device)
+    st_t = torch.as_tensor(st, dtype=DTYPE, device=device)
+    y = torch.as_tensor(ctx.y, device=device)
+    ya_t = torch.as_tensor(ya, device=device)
+    masks = {k: torch.as_tensor(v, device=device) for k, v in (("val", ctx.idx["val"]), ("test", ctx.idx["test"]))}
+    pool = torch.as_tensor(ctx.pool, device=device)
+    rows: List[Dict] = []
+
+    def emit(pol: Policy, qs: List[float], rs: List[int], final: torch.Tensor, stop: torch.Tensor) -> None:
+        yh = final.argmax(-1)
+        shots = st_t[stop.clamp_min(0)]
+        cols = {"pool_shots": shots[:, pool].mean(1)}
+        for part, ix in masks.items():
+            cols[f"{part}_shots"] = shots[:, ix].mean(1)
+            cols[f"{part}_acc"] = (yh[:, ix] == y[ix]).to(DTYPE).mean(1)
+            cols[f"{part}_dis"] = (yh[:, ix] != ya_t[ix]).to(DTYPE).mean(1)
+        cols = {k: v.cpu().numpy() for k, v in cols.items()}
+        for i, (q, r) in enumerate(zip(qs, rs)):
+            rows.append({"dataset": dataset, "seed": seed, "rep": r, "policy": pol.name, "family": family(pol),
+                         "q": q, "pool_shots": float(cols["pool_shots"][i]), "val_shots": float(cols["val_shots"][i]),
+                         "test_shots": float(cols["test_shots"][i]), "val_acc": float(cols["val_acc"][i]),
+                         "test_acc": float(cols["test_acc"][i]), "val_dis": float(cols["val_dis"][i]),
+                         "test_dis": float(cols["test_dis"][i])})
+
+    with torch.no_grad():
+        for pol in f_pols:
+            for lo in range(0, reps, batch):
+                rs = list(range(lo, min(reps, lo + batch)))
+                final, stop = run_policy_batch(pol, tg, P_dev[rs], None)
+                emit(pol, [float("nan")] * len(rs), rs, final, stop)
+        pairs = [(q, r) for q in Q_GRID for r in range(reps)]
+        D = torch.as_tensor(np.stack([deltas[q] for q, _ in pairs]), dtype=DTYPE, device=device)
+        for pol in q_pols:
+            for lo in range(0, len(pairs), batch):
+                chunk = pairs[lo:lo + batch]
+                rs = [r for _, r in chunk]
+                final, stop = run_policy_batch(pol, tg, P_dev[rs], D[lo:lo + len(chunk)])
+                emit(pol, [q for q, _ in chunk], rs, final, stop)
+    return rows
 
 
 def simulate(cfg: Dict, dataset: str, seed: int, pols: List[Policy], phase: Dict, out_csv: str) -> None:
@@ -114,15 +193,23 @@ def simulate(cfg: Dict, dataset: str, seed: int, pols: List[Policy], phase: Dict
     f_pols = fixed_controls(pols, K)
     for pol in dict.fromkeys(q_pols + [Policy("as")]):
         record(pol, float("nan"), -1, analytic_prediction(pol, g), None)
-    for rep in range(reps):
-        P = P_all[rep]
-        for pol in f_pols:
-            final, stop = run_policy(pol, g, P, None)
-            record(pol, float("nan"), rep, final, stop)
-        for pol in q_pols:
-            for q in Q_GRID:
-                final, stop = run_policy(pol, g, P, deltas[q])
-                record(pol, q, rep, final, stop)
+    ncfg = cfg["neighbor_study"]
+    if str(ncfg.get("engine", "numpy")) == "torch":
+        dev = str(ncfg.get("device", "auto"))
+        if dev == "auto":
+            dev = "cuda" if torch.cuda.is_available() else "cpu"
+        rows += simulate_torch(g, P_all, deltas, q_pols, f_pols, st, ya, dataset, seed,
+                               torch.device(dev), int(ncfg.get("batch", 64)))
+    else:
+        for rep in range(reps):
+            P = P_all[rep]
+            for pol in f_pols:
+                final, stop = run_policy(pol, g, P, None)
+                record(pol, float("nan"), rep, final, stop)
+            for pol in q_pols:
+                for q in Q_GRID:
+                    final, stop = run_policy(pol, g, P, deltas[q])
+                    record(pol, q, rep, final, stop)
     os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     pd.DataFrame(rows).to_csv(out_csv, index=False)
     print(f"[neighbor_study] {dataset} seed={seed}: {len(rows)} rows -> {out_csv}")
@@ -193,22 +280,23 @@ def summarize(g: pd.DataFrame) -> pd.DataFrame:
     return s.merge(per_seed.rename("min_seed_gain_acc").reset_index(), on=["dataset", "policy"])
 
 
-SCREEN_DROP = ("as", "as+lin", "as+poe", "degree", "agree_strict")
+CONTROL_FAMILIES = ("as", "as+lin", "as+poe")
 
 
-def select_policies(screen_dir: str) -> List[Policy]:
+def select_policies(screen_dir: str, drop_families: List[str]) -> List[Policy]:
     """Best VALIDATION config per (family, uses-labels), fully covered budgets only.
 
-    degree (structure only, no gain) and agree_strict (smallest gain) are dropped
-    after screening. Fusion policies bring their post-hoc AS control.
+    Families in `drop_families` (config neighbor_study.drop_families, decided from
+    the screening results; for Cora/CiteSeer degree and agree_strict) are not
+    confirmed. Fusion policies bring their post-hoc AS control.
     """
     v = pd.read_csv(os.path.join(screen_dir, "summary_val.csv"))
     v = v[~v.policy.isin(set(v[v.coverage < 1].policy))]
     b = v.groupby(["policy", "family"]).gain_acc.mean().reset_index()
-    b = b[~b.family.isin(SCREEN_DROP)]
+    b = b[~b.family.isin(CONTROL_FAMILIES + tuple(drop_families))]
     b["labels"] = b.policy.str.contains(r"\+labels")
     chosen = set(b.sort_values("gain_acc", ascending=False).groupby(["family", "labels"]).head(1).policy)
-    grid = {p.name: p for p in screening_grid()}
+    grid = {p.name: p for p in screening_grid() + compact_grid()}
     pols = [Policy("as")] + [grid[n] for n in sorted(chosen)]
     for p in list(pols):
         if p.fuse != "none":
@@ -278,16 +366,17 @@ def main() -> None:
     ap.add_argument("cmd", choices=["run", "select", "analyze"])
     ap.add_argument("--config", default="config/baseline.yaml")
     ap.add_argument("--phase", choices=["screen", "final"], default="screen")
-    ap.add_argument("--dataset", choices=["cora", "citeseer"])
+    ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--seed", type=int)
     args = ap.parse_args()
+    limit_threads()
     cfg = load_config(args.config)
     ncfg = cfg["neighbor_study"]
     phase = ncfg[args.phase]
     odir = os.path.join(str(ncfg["output_dir"]), args.phase)
 
     if args.cmd == "select":
-        pols = select_policies(os.path.join(str(ncfg["output_dir"]), "screen"))
+        pols = select_policies(os.path.join(str(ncfg["output_dir"]), "screen"), list(ncfg.get("drop_families", [])))
         path = os.path.join(str(ncfg["output_dir"]), "selected_policies.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump([p.as_dict() for p in pols], f, indent=2)
@@ -298,7 +387,7 @@ def main() -> None:
 
     if args.cmd == "run":
         if args.phase == "screen":
-            pols = screening_grid()
+            pols = GRIDS[str(phase.get("grid", "full"))]()
         else:
             with open(os.path.join(str(ncfg["output_dir"]), "selected_policies.json"), encoding="utf-8") as f:
                 pols = [Policy(**{k: v for k, v in d.items() if k != "name"}) for d in json.load(f)]

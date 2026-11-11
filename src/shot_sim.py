@@ -41,8 +41,8 @@ class ShotContext:
 
 def load_context(cfg: Dict, dataset: str, seed: int, encoder: str = "gcn") -> ShotContext:
     mdir = model_dir(cfg, dataset, encoder, "quantum", seed)
-    data, n_classes = load_dataset(cfg, dataset)
-    model = build_model(cfg, data.num_features, n_classes, encoder, "quantum")
+    data, n_classes = load_dataset(cfg, dataset, seed)
+    model = build_model(cfg, data.num_features, n_classes, encoder, "quantum", dataset)
     model.load_state_dict(safe_load(os.path.join(mdir, "model.pt")))
     model.eval()
     with torch.no_grad():

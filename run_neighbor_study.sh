@@ -5,12 +5,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 CONFIG="${1:-config/baseline.yaml}"
 PYTHON="${PYTHON:-python}"
-JOBS="${JOBS:-10}"
+# CPU budget: JOBS parallel processes x GQNN_THREADS threads each (default 3 x 1).
+JOBS="${JOBS:-3}"
+export GQNN_THREADS="${GQNN_THREADS:-1}" OMP_NUM_THREADS="${GQNN_THREADS:-1}"
+DATASETS="$("$PYTHON" -c "from src.common import load_config; print(' '.join(load_config('$CONFIG')['data']['datasets']))")"
 
 run_phase() {
   local phase="$1"; shift
-  for d in cora citeseer; do for s in "$@"; do echo "$d $s"; done; done |
-    OMP_NUM_THREADS=4 xargs -P "$JOBS" -L 1 sh -c \
+  for d in $DATASETS; do for s in "$@"; do echo "$d $s"; done; done |
+    xargs -P "$JOBS" -L 1 sh -c \
       "\"$PYTHON\" -m src.neighbor_study run --config \"$CONFIG\" --phase $phase --dataset \$0 --seed \$1"
 }
 

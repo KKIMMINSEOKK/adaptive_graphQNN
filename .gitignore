@@ -14,3 +14,15 @@ artifacts/neighbor_study/*
 !artifacts/neighbor_study/final/
 artifacts/neighbor_study/final/*
 !artifacts/neighbor_study/final/report_test.csv
+
+# Same for the heterophilous benchmarks (config/heterophily.yaml).
+!artifacts/heterophily/
+artifacts/heterophily/*
+!artifacts/heterophily/models/
+!artifacts/heterophily/summary/
+!artifacts/heterophily/neighbor_study/
+artifacts/heterophily/neighbor_study/*
+!artifacts/heterophily/neighbor_study/selected_policies.json
+!artifacts/heterophily/neighbor_study/final/
+artifacts/heterophily/neighbor_study/final/*
+!artifacts/heterophily/neighbor_study/final/report_test.csv
