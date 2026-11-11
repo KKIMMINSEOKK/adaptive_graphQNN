@@ -47,9 +47,10 @@ def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int,
     mcfg = model_cfg(cfg, dataset)
     set_seed(seed)
     model = build_model(cfg, data.num_features, n_classes, encoder, classifier, dataset)
-    # model.device: "cpu" (default) or e.g. "cuda"; default.qubit + backprop then
-    # simulates the broadcasted statevectors on that device.
-    device = torch.device(str(mcfg.get("device", "cpu")))
+    # model.device: "auto" (cuda if available), "cuda" or "cpu"; default.qubit +
+    # backprop then simulates the broadcasted statevectors on that device.
+    dev = str(mcfg.get("device", "auto"))
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if dev == "auto" else dev)
     model = model.to(device)
     x, edge_index = data.x.to(device), data.edge_index.to(device)
     idx_d = {k: v.to(device) for k, v in idx.items()}

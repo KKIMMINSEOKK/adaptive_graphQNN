@@ -33,18 +33,18 @@ class TorchNeighborGraph:
         self.y = torch.as_tensor(g.ctx.y, device=device)
         self.stages = torch.as_tensor(g.stages, dtype=DTYPE, device=device)
         self.deg = torch.as_tensor(g.deg, dtype=DTYPE, device=device)
-        self._edges: Dict[Tuple[int, bool], Tuple[torch.Tensor, torch.Tensor]] = {}
-        self._static: Dict[Tuple[int, bool, str], torch.Tensor] = {}
+        self._edges: Dict[Tuple[int, float], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._static: Dict[Tuple[int, float, str], torch.Tensor] = {}
 
-    def edges(self, hops: int, rewire: bool):
-        key = (hops, rewire)
+    def edges(self, hops: int, rewire: float):
+        key = (hops, float(rewire))
         if key not in self._edges:
             rows, cols, _ = self.g.edges(hops, rewire)
             self._edges[key] = (torch.as_tensor(rows, device=self.dev), torch.as_tensor(cols, device=self.dev))
         return self._edges[key]
 
-    def static_weight(self, hops: int, scheme: str, rewire: bool) -> torch.Tensor:
-        key = (hops, rewire, scheme)
+    def static_weight(self, hops: int, scheme: str, rewire: float) -> torch.Tensor:
+        key = (hops, float(rewire), scheme)
         if key not in self._static:
             w = self.g.static_weight(hops, scheme, rewire)
             self._static[key] = torch.as_tensor(w, dtype=DTYPE, device=self.dev)

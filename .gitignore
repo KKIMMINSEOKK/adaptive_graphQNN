@@ -26,3 +26,22 @@ artifacts/heterophily/neighbor_study/*
 !artifacts/heterophily/neighbor_study/final/
 artifacts/heterophily/neighbor_study/final/*
 !artifacts/heterophily/neighbor_study/final/report_test.csv
+
+# Robustness experiments (run_robustness.sh): reports, summaries, candidate lists and the
+# PNG figure are kept; checkpoints (~27MB) and per-repetition rows are regenerable.
+!artifacts/robustness/
+artifacts/robustness/*
+!artifacts/robustness/*/
+artifacts/robustness/*/*
+!artifacts/robustness/figures/*.png
+!artifacts/robustness/*/summary/
+!artifacts/robustness/*/selected_policies.json
+!artifacts/robustness/*/final/
+artifacts/robustness/*/final/*
+!artifacts/robustness/*/final/report_test.csv
+!artifacts/robustness/*/neighbor_study/
+artifacts/robustness/*/neighbor_study/*
+!artifacts/robustness/*/neighbor_study/selected_policies.json
+!artifacts/robustness/*/neighbor_study/final/
+artifacts/robustness/*/neighbor_study/final/*
+!artifacts/robustness/*/neighbor_study/final/report_test.csv

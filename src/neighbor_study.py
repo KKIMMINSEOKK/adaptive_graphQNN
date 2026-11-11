@@ -164,7 +164,7 @@ def simulate_torch(g: NeighborGraph, P_all: np.ndarray, deltas: Dict[float, np.n
 def simulate(cfg: Dict, dataset: str, seed: int, pols: List[Policy], phase: Dict, out_csv: str) -> None:
     stages = [int(s) for s in cfg["adaptive_shots"]["stages"]]
     K = len(stages)
-    ctx = load_context(cfg, dataset, seed)
+    ctx = load_context(cfg, dataset, seed, str(cfg["runs"]["encoders"][0]))
     g = NeighborGraph(ctx, stages)
     base = int(phase["random_seed_base"])
     cal_err = calibration_errors(ctx, stages, int(cfg["adaptive_shots"]["calibration_reps"]), base + 1)

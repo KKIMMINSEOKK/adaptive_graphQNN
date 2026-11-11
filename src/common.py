@@ -21,6 +21,30 @@ DATASETS = {
     "actor": lambda root, t: Actor(os.path.join(root, "Actor"), transform=t),
     "amazon_ratings": lambda root, t: HeterophilousGraphDataset(root, "Amazon-ratings", transform=t),
 }
+# Controlled homophily: Cora with p% of its undirected edges rewired (same split,
+# features and labels). name -> (base dataset, rewired fraction).
+REWIRED = {f"cora_rw{p}": ("cora", p / 100) for p in (25, 50, 75, 100)}
+DATASETS.update({name: DATASETS[base] for name, (base, _) in REWIRED.items()})
+
+
+def rewire_edges(edge_index: torch.Tensor, frac: float, seed: int) -> torch.Tensor:
+    """Degree-preserving random rewiring of a fraction of undirected edges.
+
+    The endpoints ("stubs") of the selected edges are shuffled and re-paired;
+    self-loops and duplicate edges produced by the re-pairing are dropped.
+    """
+    u, v = edge_index.numpy()
+    keep = u < v
+    u, v = u[keep], v[keep]
+    rng = np.random.default_rng(seed)
+    sel = rng.random(len(u)) < frac
+    stubs = rng.permutation(np.concatenate([u[sel], v[sel]]))
+    nu, nv = stubs[: sel.sum()], stubs[sel.sum():]
+    a = np.concatenate([u[~sel], nu])
+    b = np.concatenate([v[~sel], nv])
+    ok = a != b
+    pairs = np.unique(np.stack([np.minimum(a[ok], b[ok]), np.maximum(a[ok], b[ok])]), axis=1)
+    return torch.as_tensor(np.concatenate([pairs, pairs[::-1]], axis=1), dtype=torch.long)
 
 
 def load_config(path: str) -> Dict:
@@ -65,6 +89,9 @@ def load_dataset(cfg: Dict, name: str, seed: int = 0) -> Tuple[Data, int]:
     transform = NormalizeFeatures() if bool(dcfg.get("normalize_features", True)) else None
     ds = DATASETS[name](str(dcfg["root"]), transform)
     data = ds[0]
+    if name in REWIRED:
+        frac = REWIRED[name][1]
+        data.edge_index = rewire_edges(data.edge_index, frac, seed=2026 + int(round(frac * 100)))
     if data.train_mask.dim() == 2:
         split = int(seed) % data.train_mask.size(1)
         for key in ("train_mask", "val_mask", "test_mask"):

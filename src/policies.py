@@ -53,7 +53,9 @@ class Policy:
     labels: bool = False
     hops: int = 1
     fixed_stage: int = -1
-    rewire: bool = False   # control: neighbors replaced by random nodes (in-degree kept)
+    # control: share of neighbor slots replaced by random nodes (in-degree kept);
+    # True == 1.0 (all neighbors), the original rewired control
+    rewire: float = 0.0
 
     @property
     def name(self) -> str:
@@ -75,7 +77,7 @@ class Policy:
         if self.hops > 1:
             base += f"+hops{self.hops}"
         if self.rewire:
-            base += "+rewired"
+            base += "+rewired" if float(self.rewire) >= 1.0 else f"+rewired{float(self.rewire):g}"
         return base
 
     @property
@@ -107,17 +109,24 @@ class NeighborGraph:
         self.A1 = A
         self.deg = np.asarray(A.sum(axis=1)).ravel()
         self.labels_onehot = np.eye(self.C)[ctx.y]
-        self._edges: Dict[Tuple[int, bool], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        self._static: Dict[Tuple[int, bool, str], np.ndarray] = {}
+        self._edges: Dict[Tuple[int, float], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._static: Dict[Tuple[int, float, str], np.ndarray] = {}
 
-    def edges(self, hops: int, rewire: bool = False):
-        key = (hops, rewire)
+    def edges(self, hops: int, rewire: float = 0.0):
+        key = (hops, float(rewire))
         if key not in self._edges and rewire:
             # Every node keeps its number of neighbors, but each neighbor is replaced
             # by a uniformly random other node (fixed permutation of edge sources).
-            rows, cols, hop_w = self.edges(hops, False)
-            rng = np.random.default_rng(12345 + hops)
-            cols = rng.permutation(cols)
+            # A fraction < 1 permutes the sources of a random subset of edge slots.
+            rows, cols, hop_w = self.edges(hops, 0.0)
+            if float(rewire) >= 1.0:
+                rng = np.random.default_rng(12345 + hops)
+                cols = rng.permutation(cols)
+            else:
+                rng = np.random.default_rng(12345 + hops + int(round(float(rewire) * 1000)))
+                sel = np.nonzero(rng.random(len(cols)) < float(rewire))[0]
+                cols = cols.copy()
+                cols[sel] = cols[sel][rng.permutation(len(sel))]
             same = cols == rows
             cols[same] = (cols[same] + 1) % self.N
             self._edges[key] = (rows, cols, hop_w)
@@ -137,8 +146,8 @@ class NeighborGraph:
             self._edges[key] = (rows.astype(np.int64), cols.astype(np.int64), hop_w)
         return self._edges[key]
 
-    def static_weight(self, hops: int, scheme: str, rewire: bool = False) -> np.ndarray:
-        key = (hops, rewire, scheme)
+    def static_weight(self, hops: int, scheme: str, rewire: float = 0.0) -> np.ndarray:
+        key = (hops, float(rewire), scheme)
         if key not in self._static:
             rows, cols, hop_w = self.edges(hops, rewire)
             if scheme == "uni":

@@ -23,6 +23,7 @@ experiment:
   # quantum, both datasets). Gradient clipping at 1.0 and lr <= 0.01 left the
   # hybrid model under-trained after 200 epochs (CiteSeer val ~0.50).
   model:
+    device: auto           # training device: cuda if available, else cpu
     hidden: 64
     dropout: 0.8
     n_qubits: 8            # must be >= n_classes (Cora 7, CiteSeer 6)

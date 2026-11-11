@@ -28,9 +28,9 @@ Datasets are downloaded on first use: Cora/CiteSeer (Planetoid public split) to
 50/25/25 splits; seed s uses split s) to `data/graphs/` (`config/heterophily.yaml`).
 
 **Compute.** Each process uses `GQNN_THREADS` torch/BLAS threads (default 1);
-the run scripts default to 3 CPU threads in total. Training runs on the device in
-`model.device` (`cpu` for Cora/CiteSeer, `cuda` for the heterophilous graphs,
-whose 50% training splits make CPU training slow). Policy simulation uses
+the run scripts default to 3 CPU threads in total. Training runs on `model.device`
+(`auto`: cuda if available; the committed Cora/CiteSeer checkpoints were trained
+on CPU, the heterophilous ones on GPU). Policy simulation uses
 `neighbor_study.engine: torch` (batched, GPU when available, `device: auto`);
 `engine: numpy` is the original CPU implementation and gives the same rows.
 Select the GPU with `CUDA_VISIBLE_DEVICES`.
@@ -209,8 +209,9 @@ Accuracy gain over AS at matched budgets (%p, own-prediction rules, seeds > 0):
 * Amazon-ratings: small but consistent gains that vanish with rewired
   neighbors. evidence peaks at 44.1% with ~740 average shots and the label
   variant of fuse_own at 44.4% with ~580, above AS / Fixed-1024 (44.0% / 43.9%).
-  Label homophily is weak, but GCN-smoothed neighbor predictions still agree
-  (81%), which is the signal the policies use.
+  Label homophily is weak, but neighbor predictions still agree (81%); the
+  controlled experiments in section 5 show that GCN smoothing alone does not
+  explain this (rewired Cora at similar homophily gives no gain).
 * Actor: no gain; signs vary across seeds. 45% of test nodes have no measured
   neighbor (all neighbors are training nodes), and shots barely change accuracy.
   Its shot-saving numbers are noise (the AS curve is flat) and are not reported.
@@ -221,6 +222,52 @@ Overall the gain of neighbor-aware stopping orders with neighbor informativeness
 Cora > CiteSeer > Amazon-ratings > Actor. Full table:
 `artifacts/heterophily/neighbor_study/final/report_test.csv`; statistics:
 `artifacts/heterophily/summary/graph_stats.csv`.
+
+### 5. Controlled homophily (robustness)
+
+`run_robustness.sh`, prespecified policy sets (no new screening), 5 seeds x 20
+reps. Gains are for evidence (GCN weights, lam=2) over AS at matched budgets, %p
+(seeds > 0); figure: `artifacts/robustness/figures/evidence_vs_homophily.png`.
+
+**Graph rewired, model retrained** (`config/robustness_cora_rewire.yaml`, Cora
+with 25-100% of edges rewired keeping degrees; MLP column:
+`config/robustness_cora_mlp.yaml`, one MLP encoder model, only the policies'
+neighbor graph changes):
+
+| Graph | Adjusted homophily | GCN analytic acc | GCN gain | MLP gain |
+|---|---|---|---|---|
+| Cora | 0.77 | 79.6% | +0.48 (5/5) | +0.17 (5/5) |
+| 25% rewired | 0.58 | 63.8% | +0.22 (5/5) | +0.15 (5/5) |
+| 50% rewired | 0.38 | 49.4% | +0.10 (3/5) | +0.08 (4/5) |
+| 75% rewired | 0.18 | 37.8% | -0.01 (1/5) | +0.04 (4/5) |
+| 100% rewired | 0.00 | 30.6% | +0.11 (5/5)* | +0.03 (3/5) |
+
+\* Degenerate: the GCN collapses to near-majority-class predictions, so
+neighbor predictions agree without carrying information.
+
+**Policy neighbors rewired, model unchanged** (`config/robustness_policy_rewire.yaml`):
+
+| Rewired neighbor slots | 0% | 25% | 50% | 75% | 100% |
+|---|---|---|---|---|---|
+| Cora | +0.48 | +0.25 | -0.08 | -0.54 | -0.57 |
+| CiteSeer | +0.32 | +0.14 | -0.08 | -0.33 | -0.79 |
+
+* The gain shrinks with graph homophily and is gone at an adjusted homophily of
+  about 0.2.
+* GCN smoothing amplifies the gain when neighbors are informative (Cora +0.48
+  vs +0.17 with an MLP encoder) but does not extend it to weak homophily: below
+  about 0.4 GCN and MLP gains are the same.
+* Amazon-ratings (+0.12 at 0.14) lies above the rewired-Cora trend, so real
+  heterophilous graphs can keep usable neighbor structure that label homophily
+  does not capture.
+* When the model and the policy use the same graph, none of the four main
+  policies (evidence, fuse_own, agree_scale, agree_gate) lost more than 0.03%p. It hurts (down to -0.8%p) when the policy's neighbor information
+  is corrupted relative to the graph the model was trained on, crossing zero at
+  about 50% random neighbors.
+
+Caveats: one rewired graph per level, 5 seeds (SD about 0.2%p at 50%); the MLP
+model has very low margins (mean top-1/top-2 gap 0.03), so its shot noise differs
+from the GCN's.
 
 ### Reference points and scope
 
@@ -248,6 +295,9 @@ python -m src.neighbor_study {run,select,analyze} --phase {screen,final} [--data
 # heterophilous graphs (GPU training and policy simulation)
 CUDA_VISIBLE_DEVICES=0 ./run_baseline.sh config/heterophily.yaml
 CUDA_VISIBLE_DEVICES=0 ./run_neighbor_study.sh config/heterophily.yaml
+
+# controlled-homophily robustness experiments (section 5; needs the Cora/CiteSeer models)
+CUDA_VISIBLE_DEVICES=0 ./run_robustness.sh
 ```
 
 `run_baseline.sh` uses one process with 3 threads, `run_neighbor_study.sh` 3
@@ -276,7 +326,9 @@ with `qml.exceptions.DeviceError` in its `src/qnn_model.py`.
 | `src/adaptive_shots.py` | repository-style AS evaluation |
 | `src/neighbor_study.py` | policy grid, screening, selection, matched-budget analysis, report |
 | `src/aggregate.py` | mean/SD across seeds |
-| `src/plot_neighbor_study.py` | figure |
+| `src/graph_stats.py` | homophily and neighbor-prediction statistics |
+| `src/plot_neighbor_study.py` | accuracy-vs-shots / shot-saving figure |
+| `src/plot_robustness.py` | evidence gain vs homophily figure |
 
 ## Outputs
 
@@ -291,4 +343,5 @@ summaries and the final report. Everything else is regenerable.
 | `artifacts/neighbor_study/final/report_test.csv` | final neighbor-policy report |
 | `artifacts/finite_shots/`, `artifacts/adaptive_shots/` | per-seed realizations, calibration margins, per-node flip rates and readout distributions (regenerable) |
 | `artifacts/neighbor_study/{screen,final}/` | per-repetition rows and matched-budget gains (regenerable, ~70MB) |
+| `artifacts/robustness/...` | controlled-homophily experiments: reports, summaries, candidate lists, figure (checkpoints not kept) |
 | `artifacts/heterophily/...` | same layout for `config/heterophily.yaml` (checkpoints, summaries incl. `graph_stats.csv`, selection, final report kept) |
