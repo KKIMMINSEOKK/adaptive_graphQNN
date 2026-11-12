@@ -261,13 +261,66 @@ neighbor predictions agree without carrying information.
   heterophilous graphs can keep usable neighbor structure that label homophily
   does not capture.
 * When the model and the policy use the same graph, none of the four main
-  policies (evidence, fuse_own, agree_scale, agree_gate) lost more than 0.03%p. It hurts (down to -0.8%p) when the policy's neighbor information
-  is corrupted relative to the graph the model was trained on, crossing zero at
-  about 50% random neighbors.
+  policies (evidence, fuse_own, agree_scale, agree_gate) lost more than 0.03%p
+  with the GCN encoder (with GraphSAGE they can, see section 6). It hurts (down
+  to -0.8%p) when the policy's neighbor information is corrupted relative to the
+  graph the model was trained on, crossing zero at about 50% random neighbors.
 
 Caveats: one rewired graph per level, 5 seeds (SD about 0.2%p at 50%); the MLP
 model has very low margins (mean top-1/top-2 gap 0.03), so its shot noise differs
 from the GCN's.
+
+### 6. Heterophily-robust encoder (GraphSAGE)
+
+`run_fair_encoder.sh` (`config/fair_sage_cora.yaml`, `config/fair_sage_actor.yaml`):
+GraphSAGE encoder (own features kept apart from the neighbor mean) in place of the
+GCN, retrained on Cora, 75%/100% rewired Cora and Actor; same prespecified policy
+sets as the GCN runs, 5 seeds x 20 reps. Columns at the AS-95 operating point
+(same simulation): accuracy of evidence (lam=2; GCN weights on Cora graphs,
+uniform on Actor) at the AS-95 budget, and the shots evidence needs to reach the
+AS-95 accuracy.
+
+| Graph | Adj. homophily | Encoder | Analytic | Fixed-1024 | AS-95 acc / shots | Evidence acc at AS-95 budget | Evidence shots to AS-95 acc |
+|---|---|---|---|---|---|---|---|
+| Cora | 0.77 | GCN | 79.6 | 79.2 | 79.07 / 383 | 79.30 (+0.24, 5/5) | 193 (-50%) |
+| Cora | 0.77 | SAGE | 76.7 | 76.3 | 76.31 / 410 | 76.63 (+0.32, 5/5) | 200 (-51%) |
+| 75% rewired | 0.18 | GCN | 37.8 | 36.8 | 36.82 / 864 | 36.79 (-0.02, 1/5) | 817 (-5%) |
+| 75% rewired | 0.18 | SAGE | 38.3 | 37.3 | 37.40 / 860 | 37.51 (+0.11, 4/5) | 632 (-26%) |
+| 100% rewired | -0.01 | GCN | 30.6 | 29.6 | 29.82 / 960 | 29.88 (+0.06, 5/5)* | 488 (-49%)* |
+| 100% rewired | -0.01 | SAGE | 34.5 | 34.1 | 34.06 / 849 | 33.98 (-0.08, 3/5) | 834 (-2%) |
+| Actor | 0.00 | GCN | 29.1 | 28.9 | 28.90 / 744 | 28.89 (-0.01, 2/5) | n/a** |
+| Actor | 0.00 | SAGE | 34.5 | 34.5 | 34.51 / 843 | 34.51 (-0.00, 3/5) | n/a** |
+
+\* Degenerate GCN (near-majority predictions). \*\* Accuracy is flat in the shot
+count (Fixed-128 within 0.3%p of analytic), so shots-to-match is noise.
+
+Mean gain over AS across matched budgets (%p, seeds > 0):
+
+| Graph | evidence GCN | evidence SAGE | best label-free policy, SAGE | best policy incl. train labels, SAGE |
+|---|---|---|---|---|
+| Cora | +0.48 (5) | +0.31 (5) | +0.48 (5), evidence 2-hop | +0.44 (5) |
+| 75% rewired | -0.01 (1) | +0.05 (3) | +0.05 | +0.13 (5), fidelity -1.4 |
+| 100% rewired | +0.11 (5)* | -0.19 (1) | -0.03 (2) | -0.03 (2) |
+| Actor | -0.01 (2) | -0.00 (3) | about 0 | +0.07 (4), fidelity -1.5 |
+
+* SAGE raises heterophilous accuracy by 4-5%p and does not collapse on the random
+  graph, but AS still needs about 850 shots per node there.
+* Neighbor-prediction agreement drops without GCN smoothing (Cora 84 -> 80%,
+  75% rewired 47 -> 31%, 100% rewired 64 -> 25%, Actor 57 -> 28%).
+* With homophily the gain does not depend on GCN smoothing: about half the
+  shots of AS at equal accuracy with either encoder.
+* Without homophily, evidence can now hurt (100% rewired: -0.19%p, 4/5 seeds
+  negative); the "same graph never hurts" observation of section 5 was partly a
+  GCN-smoothing effect. A deployable version needs a safeguard, e.g. lam=0 among
+  the validation candidates.
+* Gains under weak homophily come from train-label variants that change the
+  model's decisions (fidelity drops), not from better shot allocation.
+
+**Reading accuracy gains.** No stopping policy can exceed the analytic accuracy;
+it can only recover nodes lost to shot noise. At AS-95 that headroom is about
+0.5%p on Cora (79.07 vs 79.6), of which evidence recovers 45%; at the AS q=0.7
+budget (237 shots) it recovers 1.25 of 1.34%p (93%). The primary effect is
+therefore shot saving at equal accuracy, not higher accuracy.
 
 ### Reference points and scope
 
@@ -298,6 +351,9 @@ CUDA_VISIBLE_DEVICES=0 ./run_neighbor_study.sh config/heterophily.yaml
 
 # controlled-homophily robustness experiments (section 5; needs the Cora/CiteSeer models)
 CUDA_VISIBLE_DEVICES=0 ./run_robustness.sh
+
+# GraphSAGE encoder (section 6; reuses the policy sets selected for Cora/heterophily)
+CUDA_VISIBLE_DEVICES=0 ./run_fair_encoder.sh
 ```
 
 `run_baseline.sh` uses one process with 3 threads, `run_neighbor_study.sh` 3
@@ -317,7 +373,7 @@ with `qml.exceptions.DeviceError` in its `src/qnn_model.py`.
 | File | Role |
 |---|---|
 | `src/common.py` | config (incl. per-dataset model overrides), dataset loading and splits, thread limit, output paths, job list |
-| `src/models.py` | GCN/MLP encoder, VQC readout (zexp / basis), head |
+| `src/models.py` | GCN/GraphSAGE/MLP encoder, VQC readout (zexp / basis), head |
 | `src/train.py` | analytic training, checkpoint selection |
 | `src/finite_shots.py` | exact readout distribution, fixed-shot evaluation |
 | `src/shot_sim.py` | shared stage-wise shot simulation and validation calibration |
@@ -343,5 +399,6 @@ summaries and the final report. Everything else is regenerable.
 | `artifacts/neighbor_study/final/report_test.csv` | final neighbor-policy report |
 | `artifacts/finite_shots/`, `artifacts/adaptive_shots/` | per-seed realizations, calibration margins, per-node flip rates and readout distributions (regenerable) |
 | `artifacts/neighbor_study/{screen,final}/` | per-repetition rows and matched-budget gains (regenerable, ~70MB) |
+| `artifacts/fair_encoder/...` | GraphSAGE runs: summaries incl. `graph_stats.csv`, candidate lists, final reports (checkpoints not kept) |
 | `artifacts/robustness/...` | controlled-homophily experiments: reports, summaries, candidate lists, figure (checkpoints not kept) |
 | `artifacts/heterophily/...` | same layout for `config/heterophily.yaml` (checkpoints, summaries incl. `graph_stats.csv`, selection, final report kept) |

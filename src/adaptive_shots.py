@@ -122,7 +122,7 @@ def main() -> None:
     ap.add_argument("--config", default="config/baseline.yaml")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--dataset", choices=sorted(DATASETS))
-    ap.add_argument("--encoder", choices=["gcn", "mlp"], default="gcn")
+    ap.add_argument("--encoder", choices=["gcn", "sage", "mlp"], default="gcn")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()

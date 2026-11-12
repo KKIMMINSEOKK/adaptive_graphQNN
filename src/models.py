@@ -22,7 +22,7 @@ import pennylane as qml
 import torch
 from torch import nn
 import torch.nn.functional as F
-from torch_geometric.nn import GCNConv
+from torch_geometric.nn import GCNConv, SAGEConv
 
 from .common import model_cfg
 
@@ -32,6 +32,24 @@ class GCNEncoder(nn.Module):
         super().__init__()
         self.conv1 = GCNConv(in_dim, hidden)
         self.conv2 = GCNConv(hidden, out_dim)
+        self.dropout = float(dropout)
+
+    def forward(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        x = F.relu(self.conv1(x, edge_index))
+        x = F.dropout(x, p=self.dropout, training=self.training)
+        return self.conv2(x, edge_index)
+
+
+class SAGEEncoder(nn.Module):
+    """2-layer GraphSAGE (mean aggregation, separate root weight). Keeping the
+    node's own representation apart from its neighbors' mean is the standard
+    baseline for heterophilous graphs, where GCN averaging blurs the node."""
+
+    def __init__(self, in_dim: int, hidden: int, out_dim: int, dropout: float) -> None:
+        super().__init__()
+        self.conv1 = SAGEConv(in_dim, hidden)
+        self.conv2 = SAGEConv(hidden, out_dim)
         self.dropout = float(dropout)
 
     def forward(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
@@ -205,7 +223,7 @@ class GraphQNN(nn.Module):
         self.n_qubits, self.n_layers = int(n_qubits), int(n_layers)
         self.angle_scale = float(angle_scale)
 
-        enc_cls = {"gcn": GCNEncoder, "mlp": MLPEncoder}[self.encoder_type]
+        enc_cls = {"gcn": GCNEncoder, "sage": SAGEEncoder, "mlp": MLPEncoder}[self.encoder_type]
         self.encoder = enc_cls(self.in_dim, int(hidden), self.n_qubits, float(dropout))
 
         if self.classifier_type == "quantum":

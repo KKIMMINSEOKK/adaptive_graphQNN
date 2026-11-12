@@ -12,6 +12,7 @@ experiment:
   # Baseline = GCN + quantum classifier with a fixed shot count for every node.
   #   encoder=gcn : 2-layer GCN, angles use neighbor aggregation
   #   encoder=mlp : (optional) 2-layer MLP on node features only, no-graph control
+  #   encoder=sage: (optional) 2-layer GraphSAGE, own features kept apart from neighbors' mean
   #   classifier=quantum   : angles -> PQC -> <Z_i> on n_classes wires -> head
   #   classifier=classical : (optional) angles -> Linear+tanh (same bounded readout) -> head
   runs:
