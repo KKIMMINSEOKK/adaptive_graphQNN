@@ -33,32 +33,43 @@ class TorchNeighborGraph:
         self.y = torch.as_tensor(g.ctx.y, device=device)
         self.stages = torch.as_tensor(g.stages, dtype=DTYPE, device=device)
         self.deg = torch.as_tensor(g.deg, dtype=DTYPE, device=device)
-        self._edges: Dict[Tuple[int, float], Tuple[torch.Tensor, torch.Tensor]] = {}
-        self._static: Dict[Tuple[int, float, str], torch.Tensor] = {}
+        self._edges: Dict[Tuple, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._static: Dict[Tuple, torch.Tensor] = {}
+        self._compat: Dict[Tuple, torch.Tensor] = {}
 
-    def edges(self, hops: int, rewire: float):
-        key = (hops, float(rewire))
+    def edges(self, hops: int, rewire: float, graph: str = "g"):
+        key = (hops, float(rewire), graph)
         if key not in self._edges:
-            rows, cols, _ = self.g.edges(hops, rewire)
+            rows, cols, _ = self.g.edges(hops, rewire, graph)
             self._edges[key] = (torch.as_tensor(rows, device=self.dev), torch.as_tensor(cols, device=self.dev))
         return self._edges[key]
 
-    def static_weight(self, hops: int, scheme: str, rewire: float) -> torch.Tensor:
-        key = (hops, float(rewire), scheme)
+    def static_weight(self, hops: int, scheme: str, rewire: float, graph: str = "g") -> torch.Tensor:
+        key = (hops, float(rewire), scheme, graph)
         if key not in self._static:
-            w = self.g.static_weight(hops, scheme, rewire)
+            w = self.g.static_weight(hops, scheme, rewire, graph)
             self._static[key] = torch.as_tensor(w, dtype=DTYPE, device=self.dev)
         return self._static[key]
 
-    def mix(self, pol: Policy, est: torch.Tensor, stage_of: torch.Tensor, src_vals: torch.Tensor | None = None):
-        """Batched NeighborGraph.mix: est (B, N, C) -> Q (B, N, C'), wsum (B, N)."""
-        rows, cols = self.edges(pol.hops, pol.rewire)
+    def edge_compat(self, pol: Policy) -> torch.Tensor:
+        """Per-edge compatibility matrix (E, C, C') of NeighborGraph.compat."""
+        key = (pol.hops, float(pol.rewire), pol.graph)
+        if key not in self._compat:
+            M = self.g.compat(*key)
+            _, cols, _ = self.g.edges(*key)
+            et = self.g.edge_types(*key)
+            s_lab = (~self.g.ctx.pool[cols]).astype(np.int64)
+            self._compat[key] = torch.as_tensor(M[et, s_lab], dtype=DTYPE, device=self.dev)
+        return self._compat[key]
+
+    def edge_weights(self, pol: Policy, est: torch.Tensor, stage_of: torch.Tensor):
+        rows, cols = self.edges(pol.hops, pol.rewire, pol.graph)
         static, *dyn = pol.weights.split("*")
         pool = self.pool
         B = est.shape[0]
         src = torch.where(pool[None, :, None], est, self.labels_onehot if pol.labels else torch.zeros_like(est))
         valid = pool[cols] | (pol.labels & ~pool[cols])
-        w = (self.static_weight(pol.hops, static, pol.rewire) * valid).expand(B, -1)
+        w = (self.static_weight(pol.hops, static, pol.rewire, pol.graph) * valid).expand(B, -1)
         for d in dyn:
             if d == "conf":
                 w = w * torch.where(pool[cols], margin(src[:, cols]), torch.ones((), dtype=DTYPE, device=self.dev))
@@ -69,15 +80,37 @@ class TorchNeighborGraph:
                 w = w * torch.sqrt((est[:, rows] * src[:, cols]).clamp_min(0.0)).sum(-1)
             else:
                 raise ValueError(f"Unknown dynamic weight: {d}")
+        return rows, cols, w, src
+
+    def mix(self, pol: Policy, est: torch.Tensor, stage_of: torch.Tensor, src_vals: torch.Tensor | None = None):
+        """Batched NeighborGraph.mix: est (B, N, C) -> Q (B, N, C'), wsum (B, N)."""
+        rows, cols, w, src = self.edge_weights(pol, est, stage_of)
+        B = est.shape[0]
         vals = src if src_vals is None else src_vals
         wsum = torch.zeros((B, self.N), dtype=DTYPE, device=self.dev).index_add_(1, rows, w)
         Q = torch.zeros((B, self.N, vals.shape[-1]), dtype=DTYPE, device=self.dev)
         Q.index_add_(1, rows, w[..., None] * vals[:, cols])
         has = wsum > 1e-12
-        Q = torch.where(has[..., None], Q / wsum.clamp_min(1e-300)[..., None], Q)
+        Q = torch.where(has[..., None], Q / (wsum + (1.0 if pol.agg == "shrink" else 0.0)).clamp_min(1e-300)[..., None], Q)
         return Q, wsum
 
+    def compat_loglik(self, pol: Policy, est: torch.Tensor, stage_of: torch.Tensor):
+        rows, cols, w, src = self.edge_weights(pol, est, stage_of)
+        Me = self.edge_compat(pol)
+        B = est.shape[0]
+        ll = torch.log(torch.einsum("ecd,bed->bec", Me, src[:, cols]).clamp_min(1e-12))
+        wsum = torch.zeros((B, self.N), dtype=DTYPE, device=self.dev).index_add_(1, rows, w)
+        L = torch.zeros((B, self.N, self.C), dtype=DTYPE, device=self.dev).index_add_(1, rows, w[..., None] * ll)
+        has = wsum > 1e-12
+        if pol.agg == "mean":
+            L = L / wsum.clamp_min(1e-300)[..., None]
+        L = torch.where(has[..., None], L, torch.zeros_like(L))
+        return L, has
+
     def fuse(self, pol: Policy, est: torch.Tensor, stage_of: torch.Tensor) -> torch.Tensor:
+        if pol.fuse == "cpoe":
+            L, _ = self.compat_loglik(pol, est, stage_of)
+            return torch.softmax(torch.log(est.clamp_min(1e-4)) + pol.lam * L, dim=-1)
         if pol.fuse == "lin":
             Q, wsum = self.mix(pol, est, stage_of)
             return torch.where((wsum > 1e-12)[..., None], (1 - pol.lam) * est + pol.lam * Q, est)
@@ -127,6 +160,15 @@ def stop_decision(pol: Policy, tg: TorchNeighborGraph, est: torch.Tensor, stage_
         return ((m > d) & (agree | ~has)) | (m > pol.beta * d)
     if r == "evidence":
         return m + pol.lam * tg.evidence(pol, est, stage_of) > d
+    if r == "compat":
+        L, _ = tg.compat_loglik(pol, est, stage_of)
+        top = est.argmax(-1)
+        l_top = L.gather(-1, top[..., None]).squeeze(-1)
+        rival = L.scatter(-1, top[..., None], float("-inf")).max(-1).values
+        return m + pol.lam * torch.tanh((l_top - rival) / 2) > d
+    if r == "compat_own":
+        f = tg.fuse(replace(pol, fuse="cpoe"), est, stage_of)
+        return (margin(f) > d) & (f.argmax(-1) == est.argmax(-1))
     if r in ("fuse", "fuse_own"):
         f = tg.fuse(pol if r == "fuse" else replace(pol, fuse="lin"), est, stage_of)
         ok = margin(f) > d

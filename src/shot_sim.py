@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -37,6 +37,7 @@ class ShotContext:
     edge_index: np.ndarray   # (2, E) directed edges, both directions present
     idx: Dict[str, np.ndarray]
     pool: np.ndarray         # bool (N,): measured nodes = all non-training nodes
+    alt_angles: Optional[np.ndarray] = None  # (N, n_qubits) angles of another encoder (kNN-space ablation)
 
 
 def load_context(cfg: Dict, dataset: str, seed: int, encoder: str = "gcn") -> ShotContext:

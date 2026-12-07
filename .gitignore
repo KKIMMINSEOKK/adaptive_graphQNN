@@ -58,3 +58,18 @@ artifacts/fair_encoder/*/neighbor_study/*
 !artifacts/fair_encoder/*/neighbor_study/final/
 artifacts/fair_encoder/*/neighbor_study/final/*
 !artifacts/fair_encoder/*/neighbor_study/final/report_test.csv
+
+# Plan-B neighbor study (config/planb_*.yaml, report_summary.md): policy lists, run
+# scripts and per-tag report tables are kept; checkpoints, logs and per-rep rows are regenerable.
+!artifacts/planb/
+artifacts/planb/*
+!artifacts/planb/*.json
+!artifacts/planb/*.sh
+!artifacts/planb/*/
+artifacts/planb/*/*
+!artifacts/planb/roman/run_roman.sh
+!artifacts/planb/*/neighbor_study/
+artifacts/planb/*/neighbor_study/*
+!artifacts/planb/*/neighbor_study/*/
+artifacts/planb/*/neighbor_study/*/*
+!artifacts/planb/*/neighbor_study/*/report_test.csv

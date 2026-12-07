@@ -1,0 +1,81 @@
+# Plan B: heterophily-aware neighbor policies (README section 7).
+# GraphSAGE + VQC on homophilous (Cora, CiteSeer), structured-heterophilous
+# (cora_sh50/100: class c linked to c+-1; Texas, Wisconsin, Cornell, Chameleon) and
+# uninformative heterophilous graphs (randomly rewired Cora, Actor).
+# Models: Cora/CiteSeer settings of config/fair_sage_cora.yaml; Actor of
+# config/fair_sage_actor.yaml; Chameleon / WebKB lr chosen on validation (seed 0)
+# among {0.01, 0.05} x {200, 500} epochs. Existing SAGE checkpoints of
+# artifacts/fair_encoder are copied, not retrained.
+# Policies: one configuration per family is selected on validation gains pooled
+# over every dataset of this config and of config/planb_gcn.yaml (a single general
+# setting, not tuned per graph).
+experiment:
+  title: 'Plan B: heterophily-aware neighbor policies (GraphSAGE + VQC)'
+  data:
+    root: data/graphs
+    datasets: [cora, citeseer, cora_sh50, cora_sh100, cora_rw75, cora_rw100, actor, chameleon, texas, wisconsin, cornell]
+    normalize_features: {default: true, actor: false}
+  runs:
+    encoders: [sage]
+    classifiers: [quantum]
+    seeds: [0, 1, 2, 3, 4]
+  model:
+    device: auto
+    hidden: 64
+    dropout: 0.5
+    n_qubits: 8
+    n_layers: 2
+    angle_scale: 3.141592653589793
+    use_head: true
+    head_hidden: 32
+    pl_device: default.qubit
+    diff_method: backprop
+    epochs: 500
+    patience: 500
+    lr: 0.01
+    weight_decay: 0.0005
+    weight_decay_scope: encoder
+    grad_clip_norm: 0.0
+    output_dir: artifacts/planb/sage/models
+    per_dataset:
+      actor: {lr: 0.05, epochs: 200, patience: 200}
+      texas: {lr: 0.05}
+      wisconsin: {lr: 0.05}
+      cornell: {lr: 0.05}
+  finite_shots:
+    shots: [128, 256, 512, 1024]
+    measurement_reps: 10
+    random_seed_base: 91000
+    reconstruction_tolerance: 1.0e-4
+    output_dir: artifacts/planb/sage/finite_shots
+  adaptive_shots:
+    stages: [128, 256, 512, 1024]
+    measurement_reps: 10
+    calibration_reps: 20
+    calibration_quantiles: [0.90, 0.95, 0.99]
+    primary_quantile: 0.95
+    random_seed_base: 73000
+    output_dir: artifacts/planb/sage/adaptive_shots
+  neighbor_study:
+    mlp_model_dir: artifacts/planb/mlp/sage/models   # graph-free MLP + VQC (config/planb_mlp_sage.yaml), kNN-space ablation
+    output_dir: artifacts/planb/sage/neighbor_study
+    engine: torch
+    device: auto
+    batch: 32
+    drop_families: []
+    select_from: [artifacts/planb/sage/neighbor_study/screen, artifacts/planb/gcn/neighbor_study/screen]
+    # The evidence configurations of the homophily study, confirmed as fixed references.
+    extra_policies:
+    - {rule: evidence, weights: gcn, lam: 2.0}
+    - {rule: evidence, weights: uni, lam: 2.0}
+    screen:
+      seeds: [0, 1]
+      reps: 4
+      random_seed_base: 120000
+      grid: planb
+    final:
+      seeds: [0, 1, 2, 3, 4]
+      reps: 20
+      random_seed_base: 340000
+  aggregation:
+    output_dir: artifacts/planb/sage/summary

@@ -1,0 +1,102 @@
+# Plan B (README section 7): the GCN + VQC models of config/baseline.yaml (artifacts/models,
+# not retrained) under the heterophily-aware policy grid; selection is pooled with
+# config/planb_sage.yaml.
+experiment:
+  title: "Plan B: heterophily-aware neighbor policies (GCN + VQC, Cora / CiteSeer)"
+
+  # Planetoid public split: Cora 140/500/1000, CiteSeer 120/500/1000 (train/val/test).
+  # The test partition is never used for optimization or checkpoint selection.
+  data:
+    root: "data/planetoid"
+    datasets: [cora, citeseer]
+    normalize_features: true
+
+  # Every (dataset, encoder, classifier, seed) combination is one run.
+  # Baseline = GCN + quantum classifier with a fixed shot count for every node.
+  #   encoder=gcn : 2-layer GCN, angles use neighbor aggregation
+  #   encoder=mlp : (optional) 2-layer MLP on node features only, no-graph control
+  #   encoder=sage: (optional) 2-layer GraphSAGE, own features kept apart from neighbors' mean
+  #   classifier=quantum   : angles -> PQC -> <Z_i> on n_classes wires -> head
+  #   classifier=classical : (optional) angles -> Linear+tanh (same bounded readout) -> head
+  runs:
+    encoders: [gcn]
+    classifiers: [quantum]
+    seeds: [0, 1, 2, 3, 4]
+
+  # Training hyperparameters were chosen on VALIDATION accuracy (3 seeds, GCN +
+  # quantum, both datasets). Gradient clipping at 1.0 and lr <= 0.01 left the
+  # hybrid model under-trained after 200 epochs (CiteSeer val ~0.50).
+  model:
+    device: auto           # training device: cuda if available, else cpu
+    hidden: 64
+    dropout: 0.8
+    n_qubits: 8            # must be >= n_classes (Cora 7, CiteSeer 6)
+    n_layers: 2
+    angle_scale: 3.141592653589793
+    use_head: true
+    head_hidden: 32
+    # default.qubit + backprop simulates the whole node batch as one broadcasted
+    # statevector: ~30-100x faster than lightning.qubit + adjoint at 8 qubits.
+    # Use pl_device "auto" (lightning.gpu > lightning.qubit > default.qubit) with
+    # diff_method "adjoint" for large qubit counts.
+    pl_device: "default.qubit"
+    diff_method: "backprop"
+    epochs: 500
+    # Stop when neither val acc nor val loss improved for this many epochs.
+    # Disabled (= epochs) by default: with dropout 0.8 val loss rises long before
+    # val acc peaks, and patience 100 cut one CiteSeer seed off at val acc 0.56.
+    patience: 500
+    lr: 0.05
+    weight_decay: 0.0005
+    weight_decay_scope: "encoder"   # "encoder" (GCN weights only) or "all"
+    grad_clip_norm: 0.0    # 0 disables clipping
+    output_dir: "artifacts/models"
+
+  # Fixed-shot evaluation of analytically trained quantum classifiers.
+  # Finite-shot readout samples the exact joint Z-basis distribution of the
+  # n_classes readout wires and re-estimates <Z_i> from counts.
+  finite_shots:
+    shots: [128, 256, 512, 1024]
+    measurement_reps: 10
+    random_seed_base: 91000
+    reconstruction_tolerance: 1.0e-4
+    output_dir: "artifacts/planb/gcn/finite_shots"
+
+  # Repository-style adaptive-shot inference (own measurements only).
+  adaptive_shots:
+    stages: [128, 256, 512, 1024]
+    measurement_reps: 10
+    calibration_reps: 20
+    calibration_quantiles: [0.90, 0.95, 0.99]
+    primary_quantile: 0.95
+    random_seed_base: 73000
+    output_dir: "artifacts/planb/gcn/adaptive_shots"
+
+  # Neighbor-aware adaptive-shot study (src/neighbor_study.py). Screening and
+  # confirmation use different measurement random streams.
+  neighbor_study:
+    mlp_model_dir: artifacts/planb/mlp/gcn/models   # graph-free MLP + VQC (config/planb_mlp_gcn.yaml), kNN-space ablation
+    output_dir: "artifacts/planb/gcn/neighbor_study"
+    # Policy simulation engine: torch (batched, GPU if available; matches the numpy
+    # engine row for row) or numpy (original CPU implementation).
+    engine: torch
+    device: auto
+    batch: 64
+    # Families not carried to confirmation (decided from screening: no gain / smallest gain).
+    drop_families: []
+    select_from: [artifacts/planb/sage/neighbor_study/screen, artifacts/planb/gcn/neighbor_study/screen]
+    extra_policies:
+    - {rule: evidence, weights: gcn, lam: 2.0}
+    - {rule: evidence, weights: uni, lam: 2.0}
+    screen:
+      seeds: [0, 1]
+      reps: 4
+      random_seed_base: 120000
+      grid: planb
+    final:
+      seeds: [0, 1, 2, 3, 4]
+      reps: 20
+      random_seed_base: 340000
+
+  aggregation:
+    output_dir: "artifacts/planb/gcn/summary"

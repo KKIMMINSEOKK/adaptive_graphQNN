@@ -29,6 +29,8 @@ import pandas as pd
 import torch
 
 from .common import DATASETS, limit_threads, load_config
+from .finite_shots import safe_load
+from .models import build_model
 from .policies import NeighborGraph, Policy, analytic_prediction, run_policy
 from .policies_torch import DTYPE, TorchNeighborGraph, run_policy_batch
 from .shot_sim import calibration_errors, deltas_for, load_context, pool_estimates
@@ -46,7 +48,8 @@ W_SMALL = ["uni", "feat", "emb", "uni*conf", "emb*conf", "uni*bhat"]
 def family(p: Policy) -> str:
     if p.rule in ("fixed", "as"):
         return p.rule + ("+" + p.fuse if p.fuse != "none" else "")
-    return p.rule + ("_" + p.fuse if p.rule == "fuse" else "") + ("_hops2" if p.hops > 1 else "")
+    return (p.rule + ("_" + p.fuse if p.rule == "fuse" else "") + ("_hops2" if p.hops > 1 else "")
+            + ("_" + p.graph if p.graph != "g" else ""))
 
 
 def screening_grid() -> List[Policy]:
@@ -99,7 +102,51 @@ def compact_grid() -> List[Policy]:
     return list(dict.fromkeys(pols))
 
 
-GRIDS = {"full": screening_grid, "compact": compact_grid}
+def planb_grid() -> List[Policy]:
+    """Heterophily-aware candidates (compat family, kNN neighbor sets) next to the
+    homophily-based references (evidence, fuse_own) and the repository rule."""
+    pols: List[Policy] = [Policy("as")]
+    for lab in (False, True):
+        pols += [Policy("evidence", w, lam=l, labels=lab) for w, l in itertools.product(("uni", "gcn", "uni*conf"), (0.5, 1.0, 2.0, 3.0))]
+        pols += [Policy("evidence", "uni", lam=l, labels=lab, hops=2) for l in (0.5, 1.0)]
+        pols += [Policy("fuse_own", w, lam=l, labels=lab) for w, l in itertools.product(("uni", "uni*bhat"), (0.5, 0.8))]
+        for hops in (1, 2):
+            pols += [Policy("compat", w, lam=l, labels=lab, hops=hops, agg=a)
+                     for w, l, a in itertools.product(("uni", "gcn", "uni*conf"), (0.5, 1.0, 2.0, 3.0, 4.0), ("mean", "sum"))]
+            pols += [Policy("compat_own", w, lam=l, labels=lab, hops=hops, agg=a)
+                     for w, l, a in itertools.product(("uni", "uni*conf"), (0.25, 0.5, 1.0, 2.0), ("mean", "sum"))]
+        for l, a in itertools.product((0.25, 0.5, 1.0), ("mean", "sum")):
+            pols += [Policy("fuse", "uni", lam=l, fuse="cpoe", labels=lab, agg=a),
+                     Policy("as", "uni", lam=l, fuse="cpoe", labels=lab, agg=a)]
+    for gr in ("knn10", "g+knn10"):
+        pols += [Policy("evidence", "uni", lam=l, graph=gr) for l in (1.0, 2.0)]
+        pols += [Policy("compat", "uni", lam=l, graph=gr) for l in (1.0, 2.0)]
+    return list(dict.fromkeys(pols))
+
+
+def planb_pilot_grid() -> List[Policy]:
+    """Small first look at the planb families (no labels, uniform weights)."""
+    pols = [Policy("as"), Policy("evidence", "gcn", lam=2.0), Policy("evidence", "uni", lam=2.0),
+            Policy("fuse_own", "uni", lam=0.5)]
+    pols += [Policy("compat", "uni", lam=l, hops=h, agg=a)
+             for l, h, a in itertools.product((1.0, 2.0, 3.0), (1, 2), ("mean", "sum"))]
+    pols += [Policy("compat_own", "uni", lam=l, agg=a) for l, a in itertools.product((0.5, 1.0), ("mean", "sum"))]
+    pols += [Policy("evidence", "uni", lam=2.0, graph="knn10"), Policy("compat", "uni", lam=2.0, graph="knn10")]
+    return pols
+
+
+def planb_emb_grid() -> List[Policy]:
+    """Similarity-gated evidence: graph (and graph + angle-kNN) neighbors weighted by
+    the cosine similarity of their PQC angles to the node's, next to the references."""
+    pols = [Policy("as"), Policy("evidence", "gcn", lam=2.0), Policy("evidence", "uni", lam=2.0, graph="knn10"),
+            Policy("evidence", "uni", lam=2.0, graph="g+knn10")]
+    for w, l, gr, a in itertools.product(("emb", "emb4"), (1.0, 2.0, 3.0), ("g", "g+knn10", "knn10"), ("mean", "shrink")):
+        pols.append(Policy("evidence", w, lam=l, graph=gr, agg=a))
+    return pols
+
+
+GRIDS = {"full": screening_grid, "compact": compact_grid, "planb": planb_grid, "planb_pilot": planb_pilot_grid,
+         "planb_emb": planb_emb_grid}
 
 
 def fixed_controls(pols: List[Policy], K: int) -> List[Policy]:
@@ -107,8 +154,8 @@ def fixed_controls(pols: List[Policy], K: int) -> List[Policy]:
     out = [Policy("fixed", fixed_stage=k) for k in range(K)]
     for p in pols:
         if p.fuse != "none":
-            out += [Policy("fixed", p.weights, lam=p.lam, fuse=p.fuse, labels=p.labels, hops=p.hops, fixed_stage=k)
-                    for k in range(K)]
+            out += [Policy("fixed", p.weights, lam=p.lam, fuse=p.fuse, labels=p.labels, hops=p.hops, fixed_stage=k,
+                           agg=p.agg, graph=p.graph) for k in range(K)]
     return list(dict.fromkeys(out))
 
 
@@ -161,10 +208,23 @@ def simulate_torch(g: NeighborGraph, P_all: np.ndarray, deltas: Dict[float, np.n
     return rows
 
 
+def mlp_angles(cfg: Dict, dataset: str, seed: int, x: np.ndarray, n_classes: int) -> np.ndarray:
+    """PQC angles of the graph-free MLP + VQC model trained with the same settings
+    (neighbor_study.mlp_model_dir), for the kNN-space ablation ("mknn" neighbor sets)."""
+    path = os.path.join(str(cfg["neighbor_study"]["mlp_model_dir"]), dataset, "mlp_quantum", f"seed_{seed}", "model.pt")
+    m = build_model(cfg, x.shape[1], n_classes, "mlp", "quantum", dataset)
+    m.load_state_dict(safe_load(path))
+    m.eval()
+    with torch.no_grad():
+        return m.angles(torch.as_tensor(x, dtype=torch.float32), torch.empty((2, 0), dtype=torch.long)).numpy().astype(np.float64)
+
+
 def simulate(cfg: Dict, dataset: str, seed: int, pols: List[Policy], phase: Dict, out_csv: str) -> None:
     stages = [int(s) for s in cfg["adaptive_shots"]["stages"]]
     K = len(stages)
     ctx = load_context(cfg, dataset, seed, str(cfg["runs"]["encoders"][0]))
+    if any(p.graph.split("+")[-1].startswith("m") and "knn" in p.graph for p in pols):  # mknn, ml2knn, ml1knn
+        ctx.alt_angles = mlp_angles(cfg, dataset, seed, ctx.x, ctx.n_classes)
     g = NeighborGraph(ctx, stages)
     base = int(phase["random_seed_base"])
     cal_err = calibration_errors(ctx, stages, int(cfg["adaptive_shots"]["calibration_reps"]), base + 1)
@@ -283,24 +343,28 @@ def summarize(g: pd.DataFrame) -> pd.DataFrame:
 CONTROL_FAMILIES = ("as", "as+lin", "as+poe")
 
 
-def select_policies(screen_dir: str, drop_families: List[str]) -> List[Policy]:
+def select_policies(screen_dir: str | List[str], drop_families: List[str]) -> List[Policy]:
     """Best VALIDATION config per (family, uses-labels), fully covered budgets only.
 
     Families in `drop_families` (config neighbor_study.drop_families, decided from
     the screening results; for Cora/CiteSeer degree and agree_strict) are not
-    confirmed. Fusion policies bring their post-hoc AS control.
+    confirmed. Fusion policies bring their post-hoc AS control. Several screening
+    directories (neighbor_study.select_from) are pooled: the mean validation gain
+    over all their datasets selects one configuration for every graph.
     """
-    v = pd.read_csv(os.path.join(screen_dir, "summary_val.csv"))
+    dirs = [screen_dir] if isinstance(screen_dir, str) else screen_dir
+    v = pd.concat([pd.read_csv(os.path.join(d, "summary_val.csv")).assign(src=d) for d in dirs], ignore_index=True)
+    v["dataset"] = v.src + ":" + v.dataset
     v = v[~v.policy.isin(set(v[v.coverage < 1].policy))]
     b = v.groupby(["policy", "family"]).gain_acc.mean().reset_index()
     b = b[~b.family.isin(CONTROL_FAMILIES + tuple(drop_families))]
     b["labels"] = b.policy.str.contains(r"\+labels")
     chosen = set(b.sort_values("gain_acc", ascending=False).groupby(["family", "labels"]).head(1).policy)
-    grid = {p.name: p for p in screening_grid() + compact_grid()}
+    grid = {p.name: p for p in screening_grid() + compact_grid() + planb_grid()}
     pols = [Policy("as")] + [grid[n] for n in sorted(chosen)]
     for p in list(pols):
         if p.fuse != "none":
-            pols.append(Policy("as", p.weights, lam=p.lam, fuse=p.fuse, labels=p.labels, hops=p.hops))
+            pols.append(replace(p, rule="as", alpha=0.0, beta=0.0, tau=0.0))
     # Rewired-neighbor control for every neighbor-aware candidate (homophily check).
     pols += [replace(p, rewire=True) for p in list(pols) if p.uses_neighbors]
     return list(dict.fromkeys(pols))
@@ -368,15 +432,23 @@ def main() -> None:
     ap.add_argument("--phase", choices=["screen", "final"], default="screen")
     ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--seed", type=int)
+    ap.add_argument("--grid", help="override the screening grid of the phase")
+    ap.add_argument("--tag", help="output subdirectory instead of the phase name (e.g. a pilot run)")
+    ap.add_argument("--policies", help="policy list (JSON) for the final phase instead of <output_dir>/selected_policies.json")
     args = ap.parse_args()
     limit_threads()
     cfg = load_config(args.config)
     ncfg = cfg["neighbor_study"]
     phase = ncfg[args.phase]
-    odir = os.path.join(str(ncfg["output_dir"]), args.phase)
+    odir = os.path.join(str(ncfg["output_dir"]), args.tag or args.phase)
 
     if args.cmd == "select":
-        pols = select_policies(os.path.join(str(ncfg["output_dir"]), "screen"), list(ncfg.get("drop_families", [])))
+        src = ncfg.get("select_from") or os.path.join(str(ncfg["output_dir"]), "screen")
+        pols = select_policies(src, list(ncfg.get("drop_families", [])))
+        # Fixed references confirmed regardless of screening (e.g. the configuration
+        # proposed in an earlier study), with their rewired controls.
+        extra = [Policy(**d) for d in ncfg.get("extra_policies", [])]
+        pols = list(dict.fromkeys(pols + extra + [replace(p, rewire=True) for p in extra if p.uses_neighbors]))
         path = os.path.join(str(ncfg["output_dir"]), "selected_policies.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump([p.as_dict() for p in pols], f, indent=2)
@@ -387,9 +459,9 @@ def main() -> None:
 
     if args.cmd == "run":
         if args.phase == "screen":
-            pols = GRIDS[str(phase.get("grid", "full"))]()
+            pols = GRIDS[args.grid or str(phase.get("grid", "full"))]()
         else:
-            with open(os.path.join(str(ncfg["output_dir"]), "selected_policies.json"), encoding="utf-8") as f:
+            with open(args.policies or os.path.join(str(ncfg["output_dir"]), "selected_policies.json"), encoding="utf-8") as f:
                 pols = [Policy(**{k: v for k, v in d.items() if k != "name"}) for d in json.load(f)]
         simulate(cfg, args.dataset, int(args.seed), pols, phase, os.path.join(odir, f"{args.dataset}_seed{args.seed}.csv"))
         return

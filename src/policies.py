@@ -19,14 +19,35 @@ own top-1/top-2 margin, top = own argmax):
   evidence     : m + lam * s > delta, s = neighbor-mixture margin of top vs best rival
   fuse         : margin(fused) > delta, fused = own estimate combined with neighbors
   fuse_own     : like fuse but also requires argmax(fused) == top; prediction is own
+  compat       : m + lam * tanh(s / 2) > delta, s = L(top) - max_{c != top} L(c), the
+                 neighbor log-likelihood ratio under a class-compatibility matrix
+  compat_own   : margin(softmax(log p_i + lam * L)) > delta and its argmax == top;
+                 prediction is own
+
+Class compatibility (heterophily-aware neighbor evidence): M_t[c, c'] = expected
+observation c' of a neighbor (edge type t: 1-hop, 2-hop, kNN) of a node of class
+c, estimated on labeled centers (train + val) from the neighbors' analytic
+predictions (measured neighbors) or labels (training neighbors), shrunk towards
+the class-independent observation distribution (strength KAPPA). Neighbor j
+contributes l_j(c) = log sum_c' M_t[c, c'] obs_j(c'); L = sum_j w_ij l_j
+(agg="sum") or its weighted mean (agg="mean"). Homophily -> M near diagonal
+(evidence-like); uninformative neighbors -> L constant over classes -> AS.
 
 Final prediction: own estimate (fuse="none") or a neighbor fusion
   lin : (1 - lam) * p_i + lam * Q_i,  Q_i = weighted mean of neighbor estimates
   poe : softmax(log p_i + lam * sum_j w_ij log p_j)   (product of experts)
+  cpoe: softmax(log p_i + lam * L_i)   (compatibility posterior)
+
+Neighbor sets (graph): "g" graph neighbors (hops 1 or 2), "knn<k>" the k nearest
+nodes by cosine of PQC input angles, "g+knn<k>" both. Ablations of the kNN space:
+"fknn<k>" raw node features, "mknn<k>" PQC angles of a graph-free MLP encoder.
+Distance instead of cosine: suffix l2 (Euclidean) or l1 on the space, e.g. "l2knn<k>"
+(PQC angles), "fl2knn<k>" (raw features), "ml2knn<k>" (MLP-encoder angles).
 
 Neighbor weights "static[*dynamic...]":
   static : uni | gcn (1/sqrt((d_i+1)(d_j+1))) | feat (cosine of input features)
            | emb (positive cosine of PQC input angles)
+           | rbf (exp(-||theta_i - theta_j||^2 / h^2), h^2 = median squared edge distance)
   dynamic: conf (neighbor margin) | shots (neighbor shots / max) | bhat
            (Bhattacharyya similarity between own and neighbor estimates)
 """
@@ -56,6 +77,8 @@ class Policy:
     # control: share of neighbor slots replaced by random nodes (in-degree kept);
     # True == 1.0 (all neighbors), the original rewired control
     rewire: float = 0.0
+    agg: str = "mean"       # compat aggregation: mean | sum; evidence: mean | shrink (divide by sum w + 1)
+    graph: str = "g"        # neighbor set: g | knn<k> | g+knn<k>
 
     @property
     def name(self) -> str:
@@ -76,6 +99,10 @@ class Policy:
             base += "+labels"
         if self.hops > 1:
             base += f"+hops{self.hops}"
+        if self.agg != "mean":
+            base += f"+{self.agg}"
+        if self.graph != "g":
+            base += f"+{self.graph}"
         if self.rewire:
             base += "+rewired" if float(self.rewire) >= 1.0 else f"+rewired{float(self.rewire):g}"
         return base
@@ -94,6 +121,39 @@ def _cosine_rows(a: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarra
     return np.einsum("ij,ij->i", a[rows], a[cols]) / (n[rows] * n[cols])
 
 
+KAPPA = 10.0  # shrinkage strength of the compatibility estimate (pseudo-observations per class)
+
+
+def knn_edges(vecs: np.ndarray, k: int, metric: str = "cos") -> Tuple[np.ndarray, np.ndarray]:
+    """Directed edges i <- j for the k nearest nodes j != i.
+
+    metric "cos": largest cosine similarity; "l2" / "l1": smallest Euclidean / L1
+    distance (the PQC output bound TV <= 0.5 * ||dtheta||_1 is in L1 of the angles).
+    """
+    v = np.asarray(vecs, dtype=np.float64)
+    if metric == "cos":
+        v = v / np.clip(np.linalg.norm(v, axis=1, keepdims=True), 1e-12, None)
+    N = len(v)
+    chunk = 256 if metric == "l1" else 2048
+    sq = (v ** 2).sum(1)
+    rows, cols = [], []
+    for lo in range(0, N, chunk):
+        blk = v[lo:lo + chunk]
+        if metric == "cos":
+            score = blk @ v.T                                   # higher = closer
+        elif metric == "l2":
+            score = -(sq[lo:lo + chunk, None] - 2.0 * blk @ v.T + sq[None])
+        elif metric == "l1":
+            score = -np.abs(blk[:, None, :].astype(np.float32) - v[None].astype(np.float32)).sum(-1)
+        else:
+            raise ValueError(f"Unknown kNN metric: {metric!r}")
+        score[np.arange(score.shape[0]), np.arange(lo, lo + score.shape[0])] = -np.inf
+        nb = np.argpartition(-score, k, axis=1)[:, :k]
+        rows.append(np.repeat(np.arange(lo, lo + score.shape[0]), k))
+        cols.append(nb.ravel())
+    return np.concatenate(rows), np.concatenate(cols)
+
+
 class NeighborGraph:
     """Edge lists (i <- j) and static edge weights, cached per hop setting."""
 
@@ -109,16 +169,51 @@ class NeighborGraph:
         self.A1 = A
         self.deg = np.asarray(A.sum(axis=1)).ravel()
         self.labels_onehot = np.eye(self.C)[ctx.y]
-        self._edges: Dict[Tuple[int, float], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        self._static: Dict[Tuple[int, float, str], np.ndarray] = {}
+        self._edges: Dict[Tuple, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._etype: Dict[Tuple, np.ndarray] = {}
+        self._static: Dict[Tuple, np.ndarray] = {}
+        self._compat: Dict[Tuple, np.ndarray] = {}
 
-    def edges(self, hops: int, rewire: float = 0.0):
-        key = (hops, float(rewire))
+    def knn_space(self, space: str) -> np.ndarray:
+        """Vectors for kNN neighbor sets: "" PQC angles of the model being measured,
+        "f" raw node features, "m" PQC angles of a graph-free MLP encoder (ctx.alt_angles)."""
+        if space == "":
+            return self.ctx.angles
+        if space == "f":
+            return self.ctx.x
+        if space == "m":
+            if self.ctx.alt_angles is None:
+                raise ValueError("mknn needs ctx.alt_angles (neighbor_study.mlp_model_dir)")
+            return self.ctx.alt_angles
+        raise ValueError(f"Unknown kNN space: {space!r}")
+
+    def edge_types(self, hops: int, rewire: float = 0.0, graph: str = "g") -> np.ndarray:
+        """Edge type per edge of edges(...): 0 = 1-hop, 1 = 2-hop, 2 = kNN."""
+        self.edges(hops, rewire, graph)
+        return self._etype[(hops, float(rewire), graph)]
+
+    def edges(self, hops: int, rewire: float = 0.0, graph: str = "g"):
+        key = (hops, float(rewire), graph)
+        if key not in self._edges and graph != "g" and not rewire:
+            parts = []
+            if graph.startswith("g+"):
+                r, c, h = self.edges(hops, 0.0, "g")
+                parts.append((r, c, h, self.edge_types(hops, 0.0, "g")))
+            # "<space><metric>knn<k>": space "" (PQC angles) | f | m, metric "" (cosine) | l2 | l1
+            space, k = graph.split("+")[-1].split("knn")
+            metric = space[-2:] if space[-2:] in ("l1", "l2") else "cos"
+            if metric != "cos":
+                space = space[:-2]
+            r, c = knn_edges(self.knn_space(space), int(k), metric)
+            parts.append((r, c, np.ones(len(r)), np.full(len(r), 2)))
+            self._edges[key] = tuple(np.concatenate([p[i] for p in parts]) for i in range(3))
+            self._etype[key] = np.concatenate([p[3] for p in parts])
         if key not in self._edges and rewire:
             # Every node keeps its number of neighbors, but each neighbor is replaced
             # by a uniformly random other node (fixed permutation of edge sources).
             # A fraction < 1 permutes the sources of a random subset of edge slots.
-            rows, cols, hop_w = self.edges(hops, 0.0)
+            rows, cols, hop_w = self.edges(hops, 0.0, graph)
+            self._etype[key] = self.edge_types(hops, 0.0, graph)
             if float(rewire) >= 1.0:
                 rng = np.random.default_rng(12345 + hops)
                 cols = rng.permutation(cols)
@@ -144,35 +239,59 @@ class NeighborGraph:
                 cols = np.concatenate([c1.col, c2.col])
                 hop_w = np.concatenate([np.ones(c1.nnz), np.full(c2.nnz, 0.5)])
             self._edges[key] = (rows.astype(np.int64), cols.astype(np.int64), hop_w)
+            self._etype[key] = (hop_w < 1).astype(np.int64)
         return self._edges[key]
 
-    def static_weight(self, hops: int, scheme: str, rewire: float = 0.0) -> np.ndarray:
-        key = (hops, float(rewire), scheme)
+    def static_weight(self, hops: int, scheme: str, rewire: float = 0.0, graph: str = "g") -> np.ndarray:
+        key = (hops, float(rewire), scheme, graph)
         if key not in self._static:
-            rows, cols, hop_w = self.edges(hops, rewire)
+            rows, cols, hop_w = self.edges(hops, rewire, graph)
             if scheme == "uni":
                 w = np.ones(len(rows))
             elif scheme == "gcn":
                 w = 1.0 / np.sqrt((self.deg[rows] + 1) * (self.deg[cols] + 1))
             elif scheme == "feat":
                 w = np.clip(_cosine_rows(self.ctx.x, rows, cols), 0.0, None)
-            elif scheme == "emb":
-                w = np.clip(_cosine_rows(self.ctx.angles, rows, cols), 0.0, None)
+            elif scheme.startswith("emb"):  # emb, emb<p>: positive cosine of the PQC angles, ^p sharpens the gate
+                w = np.clip(_cosine_rows(self.ctx.angles, rows, cols), 0.0, None) ** float(scheme[3:] or 1)
+            elif scheme == "rbf":  # Gaussian kernel of the PQC-angle distance, bandwidth = median edge distance
+                d2 = ((self.ctx.angles[rows] - self.ctx.angles[cols]) ** 2).sum(1)
+                h2 = np.median(d2[d2 > 0]) if np.any(d2 > 0) else 1.0
+                w = np.exp(-d2 / h2)
             else:
                 raise ValueError(f"Unknown static weight scheme: {scheme}")
             self._static[key] = w * hop_w
         return self._static[key]
 
-    def mix(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray, src_vals: np.ndarray | None = None):
-        """Weighted neighbor aggregate of src_vals (default: neighbor estimates).
+    def compat(self, hops: int, rewire: float = 0.0, graph: str = "g") -> np.ndarray:
+        """Compatibility matrices M[t, s, c, c'] (t: edge type, s: 0 measured / 1 labeled neighbor)."""
+        key = (hops, float(rewire), graph)
+        if key not in self._compat:
+            rows, cols, _ = self.edges(hops, rewire, graph)
+            et = self.edge_types(hops, rewire, graph)
+            ctx = self.ctx
+            centers = np.zeros(self.N, dtype=bool)
+            centers[ctx.idx["train"]] = True
+            centers[ctx.idx["val"]] = True
+            pool = ctx.pool
+            obs = np.where(pool[:, None], ctx.p_analytic, self.labels_onehot)
+            M = np.empty((3, 2, self.C, self.C))
+            for t in range(3):
+                for src in range(2):
+                    sel = (et == t) & centers[rows] & (pool[cols] if src == 0 else ~pool[cols])
+                    cnt = np.zeros((self.C, self.C))
+                    np.add.at(cnt, ctx.y[rows[sel]], obs[cols[sel]])
+                    marg = cnt.sum(0) + 1.0
+                    marg /= marg.sum()
+                    M[t, src] = (cnt + KAPPA * marg) / (cnt.sum(1, keepdims=True) + KAPPA)
+            self._compat[key] = M
+        return self._compat[key]
 
-        Returns (Q, wsum): Q (N, C) and the total edge weight per node (0 = no
-        usable neighbor). Measured pool nodes contribute their current estimate;
-        training nodes contribute their one-hot label only if pol.labels.
-        """
-        rows, cols, _ = self.edges(pol.hops, pol.rewire)
+    def edge_weights(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray):
+        """(rows, cols, w, src): usable edges' weights and per-node source values."""
+        rows, cols, _ = self.edges(pol.hops, pol.rewire, pol.graph)
         static, *dyn = pol.weights.split("*")
-        w = self.static_weight(pol.hops, static, pol.rewire).copy()
+        w = self.static_weight(pol.hops, static, pol.rewire, pol.graph).copy()
         pool = self.ctx.pool
         src = np.where(pool[:, None], est, self.labels_onehot if pol.labels else 0.0)
         valid = pool[cols] | (pol.labels & ~pool[cols])
@@ -186,14 +305,48 @@ class NeighborGraph:
                 w *= np.sqrt(np.clip(est[rows] * src[cols], 0.0, None)).sum(axis=1)
             else:
                 raise ValueError(f"Unknown dynamic weight: {d}")
+        return rows, cols, w, src
+
+    def mix(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray, src_vals: np.ndarray | None = None):
+        """Weighted neighbor aggregate of src_vals (default: neighbor estimates).
+
+        Returns (Q, wsum): Q (N, C) and the total edge weight per node (0 = no
+        usable neighbor). Measured pool nodes contribute their current estimate;
+        training nodes contribute their one-hot label only if pol.labels.
+        """
+        rows, cols, w, src = self.edge_weights(pol, est, stage_of)
         vals = src if src_vals is None else src_vals
         wsum = np.bincount(rows, weights=w, minlength=self.N)
         Q = np.stack([np.bincount(rows, weights=w * vals[cols, c], minlength=self.N) for c in range(vals.shape[1])], 1)
         has = wsum > 1e-12
-        Q[has] /= wsum[has, None]
+        # agg="shrink": a unit pseudo-weight on "no information", so the aggregate
+        # fades out when the total (e.g. similarity) weight of the neighbors is small.
+        Q[has] /= wsum[has, None] + (1.0 if pol.agg == "shrink" else 0.0)
         return Q, wsum
 
+    def compat_loglik(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray):
+        """L (N, C): aggregated neighbor log-likelihood of each own class; has (N,)."""
+        rows, cols, w, src = self.edge_weights(pol, est, stage_of)
+        M = self.compat(pol.hops, pol.rewire, pol.graph)
+        et = self.edge_types(pol.hops, pol.rewire, pol.graph)
+        s_lab = (~self.ctx.pool[cols]).astype(np.int64)
+        Me = M[et, s_lab]                                      # (E, C, C')
+        ll = np.log(np.clip(np.einsum("ecd,ed->ec", Me, src[cols]), 1e-12, None))  # (E, C); 0-weight edges stay finite
+        wsum = np.bincount(rows, weights=w, minlength=self.N)
+        L = np.stack([np.bincount(rows, weights=w * ll[:, c], minlength=self.N) for c in range(self.C)], 1)
+        has = wsum > 1e-12
+        if pol.agg == "mean":
+            L[has] /= wsum[has, None]
+        L[~has] = 0.0
+        return L, has
+
     def fuse(self, pol: Policy, est: np.ndarray, stage_of: np.ndarray) -> np.ndarray:
+        if pol.fuse == "cpoe":
+            L, _ = self.compat_loglik(pol, est, stage_of)
+            z = np.log(np.clip(est, 1e-4, None)) + pol.lam * L
+            z -= z.max(axis=1, keepdims=True)
+            e = np.exp(z)
+            return e / e.sum(axis=1, keepdims=True)
         if pol.fuse == "lin":
             Q, wsum = self.mix(pol, est, stage_of)
             out = est.copy()
@@ -250,6 +403,17 @@ def stop_decision(pol: Policy, g: NeighborGraph, est: np.ndarray, stage_of: np.n
         return ((m > delta) & (agree | ~has)) | (m > pol.beta * delta)
     if r == "evidence":
         return m + pol.lam * g.evidence(pol, est, stage_of) > delta
+    if r == "compat":
+        L, _ = g.compat_loglik(pol, est, stage_of)
+        top = est.argmax(1)
+        ar = np.arange(g.N)
+        Lr = L.copy()
+        Lr[ar, top] = -np.inf
+        s = L[ar, top] - Lr.max(axis=1)
+        return m + pol.lam * np.tanh(s / 2) > delta
+    if r == "compat_own":
+        f = g.fuse(replace(pol, fuse="cpoe"), est, stage_of)
+        return (margin(f) > delta) & (f.argmax(1) == est.argmax(1))
     if r in ("fuse", "fuse_own"):
         # fuse_own predicts with its own estimate (pol.fuse == "none") but decides
         # with a linear neighbor fusion.

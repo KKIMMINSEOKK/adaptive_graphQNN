@@ -124,10 +124,12 @@ class QuantumReadout(nn.Module):
         mode: str = "zexp",
     ) -> None:
         super().__init__()
-        if n_classes > n_qubits:
-            raise ValueError(f"n_qubits={n_qubits} must be >= n_classes={n_classes}")
         self.n_qubits, self.n_layers, self.n_classes = int(n_qubits), int(n_layers), int(n_classes)
         self.mode = str(mode).lower()
+        if self.mode == "zexp" and n_classes > n_qubits:
+            raise ValueError(f"zexp readout needs n_qubits={n_qubits} >= n_classes={n_classes}")
+        if self.mode == "basis" and int(np.ceil(np.log2(n_classes))) > n_qubits:
+            raise ValueError(f"basis readout needs n_qubits={n_qubits} >= ceil(log2 {n_classes})")
         if self.mode == "zexp":
             self.measured_wires = list(range(self.n_classes))
             self.n_features = self.n_classes
