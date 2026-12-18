@@ -1,12 +1,12 @@
-# Plan B held-out check on a real heterophilous graph (README section 7).
+# GraphSAGE + 10-qubit VQC on Roman-empire, a real heterophilous graph.
 # Roman-empire (22,662 nodes, 18 classes): adjusted homophily -0.05, a neighbor
 # majority vote is right for 3% of nodes, but a class-compatibility Bayes rule on
 # neighbor labels for 43% (majority class 14%). 18 classes > n_qubits, so the
 # readout is the Z-basis distribution of the last ceil(log2 18) = 5 wires (32
 # outcomes). 10 qubits: seed-0 pilot val/test 73.2/72.7% vs 71.6/71.5% with 8
 # qubits; 12 qubits does not fit full-batch training in 24 GB.
-# The six policies are the ones selected for config/planb_*.yaml (copied, not
-# re-selected), so Roman-empire is a held-out dataset for the policy choice.
+# lambda and k were fixed before this dataset was added, so it is held out for that choice.
+# Checkpoints: artifacts/planb/roman/models. Experiments: run_experiments.sh.
 experiment:
   title: Plan B on a real heterophilous graph with strong class compatibility (Roman-empire,
     GraphSAGE + 10-qubit VQC)

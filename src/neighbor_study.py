@@ -428,7 +428,7 @@ def report(df: pd.DataFrame, gains: pd.DataFrame, match: pd.DataFrame) -> pd.Dat
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["run", "select", "analyze"])
-    ap.add_argument("--config", default="config/baseline.yaml")
+    ap.add_argument("--config", default="config/planb_gcn.yaml")
     ap.add_argument("--phase", choices=["screen", "final"], default="screen")
     ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--seed", type=int)

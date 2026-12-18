@@ -1,4 +1,4 @@
-# kNN-space ablation (README section 7): the MLP encoder ignores the graph; every other
+# kNN-space ablation (run_experiments.sh l2abl): the MLP encoder ignores the graph; every other
 # setting is that of config/planb_gcn.yaml. Only the PQC angles of these models are used,
 # to build kNN neighbor sets ("mknn") for the GNN models being measured.
 experiment:

@@ -7,7 +7,7 @@ Per dataset (mean over the configured seeds, test nodes):
   nb_vote_acc     : accuracy of that neighbor vote
   analytic_acc, mean_margin, isolated_test (no measured neighbor)
 
-Usage: python -m src.graph_stats --config config/heterophily.yaml
+Usage: python -m src.graph_stats --config config/planb_sage.yaml
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def stats_one(cfg, dataset: str, seed: int, encoder: str) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="config/baseline.yaml")
+    ap.add_argument("--config", default="config/planb_gcn.yaml")
     args = ap.parse_args()
     limit_threads()
     cfg = load_config(args.config)

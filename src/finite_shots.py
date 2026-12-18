@@ -166,7 +166,7 @@ def evaluate_one(cfg: Dict, dataset: str, encoder: str, seed: int, overwrite: bo
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="config/baseline.yaml")
+    ap.add_argument("--config", default="config/planb_gcn.yaml")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--encoder", choices=["gcn", "sage", "mlp"])

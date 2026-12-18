@@ -1,2 +1,0 @@
-dataset,encoder,classifier,n_seeds,test_acc_analytic_mean,test_macro_f1_analytic_mean,best_val_acc_mean,best_epoch_mean,train_time_sec_mean,test_acc_analytic_sd,test_macro_f1_analytic_sd,best_val_acc_sd,best_epoch_sd,train_time_sec_sd
-actor,sage,quantum,5,0.3452631578947368,0.3067423857326639,0.3681743421052632,25.6,99.91657099025323,0.010540697412365936,0.026104010321501343,0.0022257185201849422,9.60728889958036,14.77245439341997

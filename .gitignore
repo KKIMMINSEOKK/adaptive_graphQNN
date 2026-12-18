@@ -1,75 +1,44 @@
 __pycache__/
 *.pyc
 
-# Planetoid data is downloaded automatically on first use.
+# Datasets are downloaded automatically on first use.
 data/
 
-# Artifacts are regenerable; only trained checkpoints and final result tables are kept.
+# Local notes and earlier exploratory experiments (not part of the final study).
+archive/
+report_summary.md
+
+# Artifacts: trained checkpoints and the per-experiment report tables are kept;
+# per-repetition rows, logs and figures are regenerable (run_experiments.sh).
 artifacts/*
 !artifacts/models/
-!artifacts/summary/
-!artifacts/neighbor_study/
-artifacts/neighbor_study/*
-!artifacts/neighbor_study/selected_policies.json
-!artifacts/neighbor_study/final/
-artifacts/neighbor_study/final/*
-!artifacts/neighbor_study/final/report_test.csv
-
-# Same for the heterophilous benchmarks (config/heterophily.yaml).
-!artifacts/heterophily/
-artifacts/heterophily/*
-!artifacts/heterophily/models/
-!artifacts/heterophily/summary/
-!artifacts/heterophily/neighbor_study/
-artifacts/heterophily/neighbor_study/*
-!artifacts/heterophily/neighbor_study/selected_policies.json
-!artifacts/heterophily/neighbor_study/final/
-artifacts/heterophily/neighbor_study/final/*
-!artifacts/heterophily/neighbor_study/final/report_test.csv
-
-# Robustness experiments (run_robustness.sh): reports, summaries, candidate lists and the
-# PNG figure are kept; checkpoints (~27MB) and per-repetition rows are regenerable.
-!artifacts/robustness/
-artifacts/robustness/*
-!artifacts/robustness/*/
-artifacts/robustness/*/*
-!artifacts/robustness/figures/*.png
-!artifacts/robustness/*/summary/
-!artifacts/robustness/*/selected_policies.json
-!artifacts/robustness/*/final/
-artifacts/robustness/*/final/*
-!artifacts/robustness/*/final/report_test.csv
-!artifacts/robustness/*/neighbor_study/
-artifacts/robustness/*/neighbor_study/*
-!artifacts/robustness/*/neighbor_study/selected_policies.json
-!artifacts/robustness/*/neighbor_study/final/
-artifacts/robustness/*/neighbor_study/final/*
-!artifacts/robustness/*/neighbor_study/final/report_test.csv
-
-# GraphSAGE encoder runs (run_fair_encoder.sh): same as robustness.
-!artifacts/fair_encoder/
-artifacts/fair_encoder/*
-!artifacts/fair_encoder/*/
-artifacts/fair_encoder/*/*
-!artifacts/fair_encoder/*/summary/
-!artifacts/fair_encoder/*/neighbor_study/
-artifacts/fair_encoder/*/neighbor_study/*
-!artifacts/fair_encoder/*/neighbor_study/selected_policies.json
-!artifacts/fair_encoder/*/neighbor_study/final/
-artifacts/fair_encoder/*/neighbor_study/final/*
-!artifacts/fair_encoder/*/neighbor_study/final/report_test.csv
-
-# Plan-B neighbor study (config/planb_*.yaml, report_summary.md): policy lists, run
-# scripts and per-tag report tables are kept; checkpoints, logs and per-rep rows are regenerable.
 !artifacts/planb/
 artifacts/planb/*
-!artifacts/planb/*.json
-!artifacts/planb/*.sh
-!artifacts/planb/*/
+!artifacts/planb/gcn/
+!artifacts/planb/sage/
+!artifacts/planb/roman/
+!artifacts/planb/mlp/
 artifacts/planb/*/*
-!artifacts/planb/roman/run_roman.sh
+
+# Checkpoints: GCN (artifacts/models), GraphSAGE, Roman-empire and graph-free MLP controls.
+!artifacts/planb/sage/models/
+!artifacts/planb/roman/models/
+!artifacts/planb/mlp/*/
+artifacts/planb/mlp/*/*
+!artifacts/planb/mlp/*/models/
+artifacts/planb/sage/models/cora_rw75/
+artifacts/planb/sage/models/texas/
+artifacts/planb/sage/models/wisconsin/
+artifacts/planb/sage/models/cornell/
+
+# Experiment results (one folder per policy list in config/policies/).
 !artifacts/planb/*/neighbor_study/
 artifacts/planb/*/neighbor_study/*
-!artifacts/planb/*/neighbor_study/*/
+!artifacts/planb/*/neighbor_study/main/
+!artifacts/planb/*/neighbor_study/knnmetric/
+!artifacts/planb/*/neighbor_study/l2abl/
+!artifacts/planb/*/neighbor_study/uniw/
+!artifacts/planb/*/neighbor_study/lamsweep/
+!artifacts/planb/*/neighbor_study/sagehomo/
 artifacts/planb/*/neighbor_study/*/*
 !artifacts/planb/*/neighbor_study/*/report_test.csv

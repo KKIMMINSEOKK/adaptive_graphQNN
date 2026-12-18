@@ -1,4 +1,4 @@
-# kNN-space ablation (README section 7): the MLP encoder ignores the graph; every other
+# kNN-space ablation (run_experiments.sh l2abl): the MLP encoder ignores the graph; every other
 # setting is that of config/planb_sage.yaml. Only the PQC angles of these models are used,
 # to build kNN neighbor sets ("mknn") for the GNN models being measured.
 experiment:
@@ -7,9 +7,11 @@ experiment:
   data:
     root: data/graphs
     datasets:
+    - cora_sh50
     - cora_sh100
     - chameleon
     - cora_rw100
+    - actor
     normalize_features:
       default: true
       actor: false
@@ -47,12 +49,6 @@ experiment:
         lr: 0.05
         epochs: 200
         patience: 200
-      texas:
-        lr: 0.05
-      wisconsin:
-        lr: 0.05
-      cornell:
-        lr: 0.05
   finite_shots:
     shots:
     - 128
