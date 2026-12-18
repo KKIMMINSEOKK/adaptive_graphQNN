@@ -1,13 +1,12 @@
-# Tested with Python 3.13.7 (conda env "qiskit"), CPU simulation.
-# torch: the CUDA 12.8 build was used, but all experiments run on CPU; the
-# default PyPI wheel (CPU or CUDA) of the same version also works.
+# Tested with Python 3.13.7 (conda env "qiskit").
+# torch: the CUDA 12.8 build was used (training and the batched policy engine use the
+# GPU when available); the default PyPI wheel (CPU or CUDA) of the same version also works.
 --extra-index-url https://download.pytorch.org/whl/cu128
 
 numpy==2.5.4
 scipy==1.18.1
 pandas==3.0.6
 scikit-learn==1.9.1
-matplotlib==3.11.2
 PyYAML==6.0.3
 
 torch==2.11.0

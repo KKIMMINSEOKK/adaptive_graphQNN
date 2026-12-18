@@ -34,7 +34,7 @@ Static neighbor weights (Policy.weights):
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -83,9 +83,6 @@ class Policy:
         if self.rewire:
             base += "+rewired"
         return base
-
-    def as_dict(self) -> Dict:
-        return {**asdict(self), "name": self.name}
 
 
 def knn_edges(vecs: np.ndarray, k: int, metric: str = "cos") -> Tuple[np.ndarray, np.ndarray]:
