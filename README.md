@@ -60,7 +60,8 @@ used for selection. Code: `src/models.py`, adapted from the source repository's
 - `m_i` is the node's own top-1 minus top-2 estimated probability.
 - `delta_k(q)` is the q-quantile of the stage-k estimation error `2 max_c |p_hat_c - p_c|`
   on validation nodes. The quantile q is the budget knob.
-- Code: `src/adaptive_shots.py` (standalone port) and the `as` rule in `src/policies.py`.
+- Code: `calibration_errors` / `deltas_for` in `src/shot_sim.py` (delta) and the `as` rule
+  in `src/policies.py` (stopping).
 
 ### Proposed: neighbor evidence rule
 
@@ -199,6 +200,16 @@ Each control has its own policy list in `config/policies/`.
     saves more shots (61.6% vs 46.4%).
   - So the extra accuracy of graph neighbors over kNN on homophilous graphs depends on
     GCN smoothing, which makes linked nodes' outputs alike.
+- **Class compatibility** (`compat`, code only, results not shipped): models heterophily
+  directly instead of choosing similar neighbors.
+  - Estimate H[c, c'] (how often a node of class c has a neighbor predicted c') on
+    train + validation nodes.
+  - Fuse the node's own estimate with its graph neighbors through H.
+  - Stop on the fused margin (`compat_own|uni|lam=0.5+sum`).
+  - In an earlier run it beat AS on the class-shifted Cora-sh100 / sh50 (Δacc +1.19 /
+    +0.63, fidelity gains only +0.20 / +0.26). It was about 0 on Chameleon, Actor,
+    Roman-empire and Cora-rw100, where neighbor labels carry little class signal.
+  - Run it with `./run_experiments.sh compat`.
 
 ### Scope
 
@@ -233,11 +244,13 @@ from Cora when loaded.
 Single steps:
 
 ```bash
-python -m src.train --config config/planb_sage.yaml --dataset chameleon --encoder sage --classifier quantum --seed 0
-python -m src.neighbor_study run --config config/planb_sage.yaml --phase final --tag main \
-    --policies config/policies/main.json --dataset chameleon --seed 0
-python -m src.neighbor_study analyze --config config/planb_sage.yaml --phase final --tag main
+python -m src.train --config config/planb_sage.yaml --dataset chameleon --encoder sage --seed 0
+python -m src.neighbor_study run --config config/planb_sage.yaml --tag main --dataset chameleon --seed 0
+python -m src.neighbor_study analyze --config config/planb_sage.yaml --tag main
 ```
+
+`run` simulates one (dataset, seed) with the policy list `config/policies/<tag>.json`
+(override with `--policies`). `run_experiments.sh` loops it over all datasets and seeds.
 
 `analyze` writes the following to `artifacts/planb/<gcn|sage|roman>/neighbor_study/<tag>/`:
 - `report_test.csv`: per policy Δacc, seeds positive, Δfid, shot saving (mean and worst
@@ -245,10 +258,12 @@ python -m src.neighbor_study analyze --config config/planb_sage.yaml --phase fin
 - `gains_{val,test}.csv`: per-budget gains, used for the validation selection.
 - `shots_to_match_test.csv`: shots needed to reach AS accuracy at each AS operating point.
 
-Policy names read `rule|weights|lam=<lambda>[+<neighbor set>]`. The neighbor set is the
-graph (no suffix) or `<space><metric>knn<k>`:
-- space: none = circuit angles, `f` = raw features, `m` = MLP + VQC angles.
-- metric: none = cosine, `l2`, `l1`.
+Policy names read `rule|weights[|lam=<lambda>][+sum][+<neighbor set>][+rewired]`.
+- rule: `as`, `evidence`, `compat_own`; weights: `uni`, `gcn` (graph), `rbf` (kNN).
+- `+sum` (compat only) sums the neighbor log-likelihoods instead of averaging them.
+- The neighbor set is the graph (no suffix) or `<space><metric>knn<k>`:
+  - space: none = circuit angles, `f` = raw features, `m` = MLP + VQC angles.
+  - metric: none = cosine, `l2`, `l1`.
 - `+rewired` replaces neighbors by random nodes.
 
 ## Repository layout
@@ -261,9 +276,8 @@ config/planb_mlp_*.yaml        graph-free MLP + VQC (kNN-space control) -> artif
 config/policies/<tag>.json     policy list of each experiment
 src/models.py                  encoders, VQC, readout, head
 src/train.py                   training (validation checkpoint selection)
-src/shot_sim.py, finite_shots.py   exact measurement distributions, shot sampling
-src/adaptive_shots.py          standalone multiclass port of the source AS rule
-src/policies.py                neighbor sets, evidence rule, staged stopping loop (numpy)
+src/shot_sim.py                exact measurement distributions, shot sampling, AS thresholds
+src/policies.py                neighbor sets, AS / evidence / compat rules, staged stopping loop (numpy)
 src/policies_torch.py          batched GPU engine with identical decisions
 src/neighbor_study.py          experiment runner and matched-budget analysis
 src/graph_stats.py             homophily and neighbor statistics

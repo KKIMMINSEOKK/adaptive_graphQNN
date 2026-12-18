@@ -1,4 +1,4 @@
-"""Shared config, data, and path helpers for the GNN + quantum classifier baseline."""
+"""Shared config, data and path helpers."""
 from __future__ import annotations
 
 import os
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import yaml
 from torch_geometric.data import Data
-from torch_geometric.datasets import Actor, HeterophilousGraphDataset, Planetoid, WebKB, WikipediaNetwork
+from torch_geometric.datasets import Actor, HeterophilousGraphDataset, Planetoid, WikipediaNetwork
 from torch_geometric.transforms import NormalizeFeatures
 from torch_geometric.utils import degree, to_undirected
 
@@ -19,21 +19,16 @@ DATASETS = {
     "cora": lambda root, t: Planetoid(root, "Cora", split="public", transform=t),
     "citeseer": lambda root, t: Planetoid(root, "CiteSeer", split="public", transform=t),
     "actor": lambda root, t: Actor(os.path.join(root, "Actor"), transform=t),
-    "amazon_ratings": lambda root, t: HeterophilousGraphDataset(root, "Amazon-ratings", transform=t),
-    # Heterophilous graphs whose class-compatibility structure is informative
-    # (directed in PyG; made undirected in load_dataset).
+    # Directed in PyG; made undirected in load_dataset.
     "chameleon": lambda root, t: WikipediaNetwork(root, "chameleon", transform=t),
-    "texas": lambda root, t: WebKB(root, "Texas", transform=t),
-    "wisconsin": lambda root, t: WebKB(root, "Wisconsin", transform=t),
-    "cornell": lambda root, t: WebKB(root, "Cornell", transform=t),
-    # Word-dependency graph, 18 syntactic roles: almost no homophily but a strongly
-    # informative class-compatibility structure (needs the basis readout, C > n_qubits).
+    # Word-dependency graph, 18 syntactic roles: almost no homophily (needs the basis
+    # readout, C > n_qubits).
     "roman_empire": lambda root, t: HeterophilousGraphDataset(root, "Roman-empire", transform=t),
 }
-UNDIRECT = {"chameleon", "texas", "wisconsin", "cornell"}
-# Controlled homophily: Cora with p% of its undirected edges rewired (same split,
-# features and labels). name -> (base dataset, rewired fraction).
-REWIRED = {f"cora_rw{p}": ("cora", p / 100) for p in (25, 50, 75, 100)}
+UNDIRECT = {"chameleon"}
+# Uninformative graph: Cora with all undirected edges rewired at random, degrees kept
+# (same split, features and labels). name -> (base dataset, rewired fraction).
+REWIRED = {"cora_rw100": ("cora", 1.0)}
 DATASETS.update({name: DATASETS[base] for name, (base, _) in REWIRED.items()})
 # Structured heterophily: Cora with p% of its undirected edges rewired so that a
 # node of class c is linked to a random node of class c-1 or c+1 (mod C).
@@ -153,22 +148,14 @@ def split_indices(data: Data) -> Dict[str, torch.Tensor]:
     }
 
 
-def run_name(encoder: str, classifier: str) -> str:
-    return f"{encoder}_{classifier}"
+def model_dir(cfg: Dict, dataset: str, encoder: str, seed: int) -> str:
+    return os.path.join(str(cfg["model"]["output_dir"]), dataset, f"{encoder}_quantum", f"seed_{seed}")
 
 
-def model_dir(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int) -> str:
-    return os.path.join(str(cfg["model"]["output_dir"]), dataset, run_name(encoder, classifier), f"seed_{seed}")
-
-
-def shots_dir(cfg: Dict, dataset: str, encoder: str, seed: int) -> str:
-    return os.path.join(str(cfg["finite_shots"]["output_dir"]), dataset, run_name(encoder, "quantum"), f"seed_{seed}")
-
-
-def jobs(cfg: Dict, classifiers: Iterable[str] | None = None) -> Iterable[Tuple[str, str, str, int]]:
+def jobs(cfg: Dict) -> Iterable[Tuple[str, str, int]]:
+    """(dataset, encoder, seed) of every configured training run."""
     rcfg = cfg["runs"]
     for dataset in cfg["data"]["datasets"]:
         for encoder in rcfg["encoders"]:
-            for classifier in (classifiers if classifiers is not None else rcfg["classifiers"]):
-                for seed in rcfg["seeds"]:
-                    yield str(dataset).lower(), str(encoder).lower(), str(classifier).lower(), int(seed)
+            for seed in rcfg["seeds"]:
+                yield str(dataset).lower(), str(encoder).lower(), int(seed)

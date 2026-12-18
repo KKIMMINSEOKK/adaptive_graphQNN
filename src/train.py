@@ -1,4 +1,4 @@
-"""Train GNN/MLP + quantum/classical node classifiers on Planetoid public splits.
+"""Train GNN (or graph-free MLP) + VQC node classifiers on exact expectations.
 
 Full-batch training: the encoder runs on the whole graph, the readout only on
 the nodes whose predictions are needed. Validation accuracy selects the
@@ -30,11 +30,11 @@ def predict(model, x: torch.Tensor, edge_index: torch.Tensor, idx: torch.Tensor)
     return torch.exp(model(x, edge_index, idx)).cpu().numpy().astype(np.float64)
 
 
-def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int, overwrite: bool = False) -> None:
-    odir = model_dir(cfg, dataset, encoder, classifier, seed)
+def train_one(cfg: Dict, dataset: str, encoder: str, seed: int, overwrite: bool = False) -> None:
+    odir = model_dir(cfg, dataset, encoder, seed)
     weights_path = os.path.join(odir, "model.pt")
     outputs_path = os.path.join(odir, "analytic_outputs.npz")
-    tag = f"{dataset} {encoder}+{classifier} seed={seed}"
+    tag = f"{dataset} {encoder}+vqc seed={seed}"
     if os.path.exists(weights_path) and os.path.exists(outputs_path) and not overwrite:
         print(f"[train] Skip existing {tag}")
         return
@@ -46,7 +46,7 @@ def train_one(cfg: Dict, dataset: str, encoder: str, classifier: str, seed: int,
 
     mcfg = model_cfg(cfg, dataset)
     set_seed(seed)
-    model = build_model(cfg, data.num_features, n_classes, encoder, classifier, dataset)
+    model = build_model(cfg, data.num_features, n_classes, encoder, dataset)
     # model.device: "auto" (cuda if available), "cuda" or "cpu"; default.qubit +
     # backprop then simulates the broadcasted statevectors on that device.
     dev = str(mcfg.get("device", "auto"))
@@ -145,19 +145,18 @@ def main() -> None:
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--dataset", choices=sorted(DATASETS))
     ap.add_argument("--encoder", choices=["gcn", "sage", "mlp"])
-    ap.add_argument("--classifier", choices=["quantum", "classical"])
     ap.add_argument("--seed", type=int)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
     cfg = load_config(args.config)
     limit_threads()
     if args.all:
-        for dataset, encoder, classifier, seed in jobs(cfg):
-            train_one(cfg, dataset, encoder, classifier, seed, overwrite=args.overwrite)
+        for dataset, encoder, seed in jobs(cfg):
+            train_one(cfg, dataset, encoder, seed, overwrite=args.overwrite)
     else:
-        if None in (args.dataset, args.encoder, args.classifier, args.seed):
-            raise SystemExit("Use --all or provide --dataset, --encoder, --classifier and --seed")
-        train_one(cfg, args.dataset, args.encoder, args.classifier, int(args.seed), overwrite=args.overwrite)
+        if None in (args.dataset, args.encoder, args.seed):
+            raise SystemExit("Use --all or provide --dataset, --encoder and --seed")
+        train_one(cfg, args.dataset, args.encoder, int(args.seed), overwrite=args.overwrite)
 
 
 if __name__ == "__main__":

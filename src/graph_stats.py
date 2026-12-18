@@ -7,6 +7,7 @@ Per dataset (mean over the configured seeds, test nodes):
   nb_vote_acc     : accuracy of that neighbor vote
   analytic_acc, mean_margin, isolated_test (no measured neighbor)
 
+Output: <neighbor_study.output_dir>/graph_stats.csv
 Usage: python -m src.graph_stats --config config/planb_sage.yaml
 """
 from __future__ import annotations
@@ -58,7 +59,7 @@ def main() -> None:
     encoder = str(cfg["runs"]["encoders"][0])
     rows = [stats_one(cfg, d, int(s), encoder) for d in cfg["data"]["datasets"] for s in cfg["runs"]["seeds"]]
     df = pd.DataFrame(rows).groupby("dataset", sort=False).mean(numeric_only=True).drop(columns="seed")
-    odir = str(cfg["aggregation"]["output_dir"])
+    odir = str(cfg["neighbor_study"]["output_dir"])
     os.makedirs(odir, exist_ok=True)
     df.to_csv(os.path.join(odir, "graph_stats.csv"))
     print((df * 100).round(1).to_string())

@@ -10,15 +10,9 @@ experiment:
     datasets: [cora, citeseer]
     normalize_features: true
 
-  # Every (dataset, encoder, classifier, seed) combination is one run.
-  #   encoder=gcn : 2-layer GCN, angles use neighbor aggregation
-  #   encoder=mlp : (optional) 2-layer MLP on node features only, no-graph control
-  #   encoder=sage: (optional) 2-layer GraphSAGE, own features kept apart from neighbors' mean
-  #   classifier=quantum   : angles -> PQC -> <Z_i> on n_classes wires -> head
-  #   classifier=classical : (optional) angles -> Linear+tanh (same bounded readout) -> head
+  # Every (dataset, encoder, seed) combination is one training run (src.train --all).
   runs:
     encoders: [gcn]
-    classifiers: [quantum]
     seeds: [0, 1, 2, 3, 4]
 
   # Training hyperparameters were chosen on VALIDATION accuracy (3 seeds, GCN +
@@ -31,7 +25,6 @@ experiment:
     n_qubits: 8            # must be >= n_classes (Cora 7, CiteSeer 6)
     n_layers: 2
     angle_scale: 3.141592653589793
-    use_head: true
     head_hidden: 32
     # default.qubit + backprop simulates the whole node batch as one broadcasted
     # statevector: ~30-100x faster than lightning.qubit + adjoint at 8 qubits.
@@ -50,51 +43,19 @@ experiment:
     grad_clip_norm: 0.0    # 0 disables clipping
     output_dir: "artifacts/models"
 
-  # Fixed-shot evaluation of analytically trained quantum classifiers.
-  # Finite-shot readout samples the exact joint Z-basis distribution of the
-  # n_classes readout wires and re-estimates <Z_i> from counts.
-  finite_shots:
-    shots: [128, 256, 512, 1024]
-    measurement_reps: 10
-    random_seed_base: 91000
-    reconstruction_tolerance: 1.0e-4
-    output_dir: "artifacts/planb/gcn/finite_shots"
-
-  # Repository-style adaptive-shot inference (own measurements only).
-  adaptive_shots:
-    stages: [128, 256, 512, 1024]
-    measurement_reps: 10
-    calibration_reps: 20
-    calibration_quantiles: [0.90, 0.95, 0.99]
-    primary_quantile: 0.95
-    random_seed_base: 73000
-    output_dir: "artifacts/planb/gcn/adaptive_shots"
-
-  # Neighbor-aware adaptive-shot study (src/neighbor_study.py). Screening and
-  # confirmation use different measurement random streams.
+  # Finite-shot experiments (src/neighbor_study.py, run_experiments.sh). Every pool node
+  # (all non-training nodes) is measured in cumulative stages; the AS thresholds are
+  # calibrated on validation nodes (calibration_reps repetitions); `reps` measurement
+  # repetitions per (dataset, seed) are shared by all policies (common random numbers).
   neighbor_study:
-    mlp_model_dir: artifacts/planb/mlp/gcn/models   # graph-free MLP + VQC (config/planb_mlp_gcn.yaml), kNN-space ablation
-    output_dir: "artifacts/planb/gcn/neighbor_study"
-    # Policy simulation engine: torch (batched, GPU if available; matches the numpy
-    # engine row for row) or numpy (original CPU implementation).
+    stages: [128, 256, 512, 1024]
+    calibration_reps: 20
+    reps: 20
+    random_seed_base: 340000
+    reconstruction_tolerance: 1.0e-4   # exact distribution vs saved analytic probabilities
+    mlp_model_dir: artifacts/planb/mlp/gcn/models   # graph-free MLP + VQC angles (kNN-space control)
+    output_dir: artifacts/planb/gcn/neighbor_study
+    # Policy simulation engine: torch (batched, GPU if available; same rows as numpy) or numpy.
     engine: torch
     device: auto
     batch: 64
-    # Families not carried to confirmation (decided from screening: no gain / smallest gain).
-    drop_families: []
-    select_from: [artifacts/planb/sage/neighbor_study/screen, artifacts/planb/gcn/neighbor_study/screen]
-    extra_policies:
-    - {rule: evidence, weights: gcn, lam: 2.0}
-    - {rule: evidence, weights: uni, lam: 2.0}
-    screen:
-      seeds: [0, 1]
-      reps: 4
-      random_seed_base: 120000
-      grid: planb
-    final:
-      seeds: [0, 1, 2, 3, 4]
-      reps: 20
-      random_seed_base: 340000
-
-  aggregation:
-    output_dir: "artifacts/planb/gcn/summary"

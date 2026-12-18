@@ -1,0 +1,22 @@
+[
+  {
+    "rule": "as",
+    "weights": "uni",
+    "lam": 0.0,
+    "fixed_stage": -1,
+    "rewire": false,
+    "agg": "mean",
+    "graph": "g",
+    "name": "as"
+  },
+  {
+    "rule": "compat_own",
+    "weights": "uni",
+    "lam": 0.5,
+    "fixed_stage": -1,
+    "rewire": false,
+    "agg": "sum",
+    "graph": "g",
+    "name": "compat_own|uni|lam=0.5+sum"
+  }
+]

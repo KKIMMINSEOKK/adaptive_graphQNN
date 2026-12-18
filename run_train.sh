@@ -14,7 +14,7 @@ export L=artifacts/planb/logs; mkdir -p "$L"
 
 train() {  # config encoder dataset seed model_dir
   [ -f "$5/$3/$2_quantum/seed_$4/model.pt" ] && return 0
-  "$PYTHON" -m src.train --config "config/$1.yaml" --dataset "$3" --encoder "$2" --classifier quantum --seed "$4" \
+  "$PYTHON" -m src.train --config "config/$1.yaml" --dataset "$3" --encoder "$2" --seed "$4" \
     > "$L/train_$1_$3_$4.log" 2>&1 || echo "FAIL train $1 $3 $4"
 }
 export -f train

@@ -3,15 +3,15 @@ GNN + variational quantum classifier for node classification.
 
 Hybrid structure (adapted from AdaptiveShot_HybridQAD_Framework/src/qnn_model.py):
   node features + graph
-    -> encoder (GCN or MLP) -> angles (n_qubits) = tanh(.) * angle_scale
-    -> readout:
-         quantum   : PQC (RY encoding + Rot/CNOT-chain ansatz) -> <Z_i>, i < n_classes
-         classical : Linear + tanh (same bounded n_classes readout, no PQC)
-    -> classical head (MLP) -> log_softmax
+    -> encoder (GCN, GraphSAGE, or a graph-free MLP control) -> angles = tanh(.) * angle_scale
+    -> PQC: RY encoding + n_layers x (Rot on every wire, CNOT chain)
+    -> readout: <Z_i> on wires 0..C-1, or the Z-basis distribution of the last
+       ceil(log2 C) wires when C > n_qubits
+    -> classical head (Linear -> GELU -> Linear) -> log_softmax
 
-The quantum readout is exactly <Z_i> on wires 0..n_classes-1, so finite-shot
-inference can sample the joint Z-basis distribution of those wires and feed
-the re-estimated expectations to the same head.
+The readout is a function of the Z-basis distribution of the measured wires, so
+finite-shot inference samples that distribution and feeds the re-estimated readout
+features to the same head.
 """
 from __future__ import annotations
 
@@ -188,39 +188,24 @@ class QuantumReadout(nn.Module):
         return self._normalize_shape(raw, int(angles.shape[0])).to(angles.dtype)
 
 
-class ClassicalReadout(nn.Module):
-    """Bounded classical stand-in for the PQC: same input/output shape and range."""
-
-    def __init__(self, n_qubits: int, n_readout: int) -> None:
-        super().__init__()
-        self.lin = nn.Linear(n_qubits, n_readout)
-        self.mode = "classical"
-        self.n_features = int(n_readout)
-
-    def forward(self, angles: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(self.lin(angles))
-
-
 class GraphQNN(nn.Module):
     def __init__(
         self,
         in_dim: int,
         n_classes: int,
         encoder: str = "gcn",
-        classifier: str = "quantum",
         hidden: int = 64,
         dropout: float = 0.5,
         n_qubits: int = 8,
         n_layers: int = 2,
         angle_scale: float = float(np.pi),
-        use_head: bool = True,
         head_hidden: int = 32,
         pl_device: str = "default.qubit",
         diff_method: str = "backprop",
         readout: str = "zexp",
     ) -> None:
         super().__init__()
-        self.encoder_type, self.classifier_type = str(encoder).lower(), str(classifier).lower()
+        self.encoder_type = str(encoder).lower()
         self.in_dim, self.n_classes = int(in_dim), int(n_classes)
         self.n_qubits, self.n_layers = int(n_qubits), int(n_layers)
         self.angle_scale = float(angle_scale)
@@ -228,34 +213,19 @@ class GraphQNN(nn.Module):
         enc_cls = {"gcn": GCNEncoder, "sage": SAGEEncoder, "mlp": MLPEncoder}[self.encoder_type]
         self.encoder = enc_cls(self.in_dim, int(hidden), self.n_qubits, float(dropout))
 
-        if self.classifier_type == "quantum":
-            self.readout = QuantumReadout(self.n_qubits, self.n_layers, self.n_classes, pl_device, diff_method, readout)
-        elif self.classifier_type == "classical":
-            self.readout = ClassicalReadout(self.n_qubits, self.n_classes)
-        else:
-            raise ValueError(f"Unknown classifier: {classifier}")
-
-        if use_head:
-            self.head = nn.Sequential(
-                nn.Linear(self.readout.n_features, int(head_hidden)),
-                nn.GELU(),
-                nn.Linear(int(head_hidden), self.n_classes),
-            )
-        else:
-            self.head = None
+        self.readout = QuantumReadout(self.n_qubits, self.n_layers, self.n_classes, pl_device, diff_method, readout)
+        self.head = nn.Sequential(
+            nn.Linear(self.readout.n_features, int(head_hidden)),
+            nn.GELU(),
+            nn.Linear(int(head_hidden), self.n_classes),
+        )
 
     def angles(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
         """Angles for ALL nodes (message passing needs the full graph)."""
         return torch.tanh(self.encoder(x, edge_index)) * self.angle_scale
 
     def head_log_probs(self, measurements: torch.Tensor) -> torch.Tensor:
-        if self.head is not None:
-            return F.log_softmax(self.head(measurements), dim=1)
-        if self.readout.mode == "basis":
-            # Direct basis readout: p(c) = P(|c>) renormalized over the C valid states.
-            p = measurements[:, : self.n_classes].clamp_min(1e-6)
-            return torch.log(p / p.sum(dim=1, keepdim=True))
-        return F.log_softmax(measurements, dim=1)
+        return F.log_softmax(self.head(measurements), dim=1)
 
     def forward(self, x: torch.Tensor, edge_index: torch.Tensor, idx: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Log-probabilities for nodes in idx (all nodes if None).
@@ -269,25 +239,23 @@ class GraphQNN(nn.Module):
         return self.head_log_probs(self.readout(a))
 
     def model_info(self) -> Dict[str, Any]:
-        def n_params(m: Optional[nn.Module]) -> int:
-            return 0 if m is None else int(sum(p.numel() for p in m.parameters() if p.requires_grad))
+        def n_params(m: nn.Module) -> int:
+            return int(sum(p.numel() for p in m.parameters() if p.requires_grad))
 
-        quantum = self.classifier_type == "quantum"
         return {
             "encoder": self.encoder_type,
-            "classifier": self.classifier_type,
             "in_dim": self.in_dim,
             "n_classes": self.n_classes,
-            "n_qubits": self.n_qubits if quantum else 0,
-            "n_layers": self.n_layers if quantum else 0,
-            "n_ry_enc": self.n_qubits if quantum else 0,
-            "n_rot": self.n_layers * self.n_qubits if quantum else 0,
-            "n_cnot": self.n_layers * max(self.n_qubits - 1, 0) if quantum else 0,
+            "n_qubits": self.n_qubits,
+            "n_layers": self.n_layers,
+            "n_ry_enc": self.n_qubits,
+            "n_rot": self.n_layers * self.n_qubits,
+            "n_cnot": self.n_layers * max(self.n_qubits - 1, 0),
             "readout": self.readout.mode,
-            "measured_wires": getattr(self.readout, "measured_wires", None),
-            "n_outcomes": 2 ** len(self.readout.measured_wires) if quantum else 0,
-            "pl_device": getattr(self.readout, "pl_device_name", None),
-            "diff_method": getattr(self.readout, "diff_method", None),
+            "measured_wires": self.readout.measured_wires,
+            "n_outcomes": 2 ** len(self.readout.measured_wires),
+            "pl_device": self.readout.pl_device_name,
+            "diff_method": self.readout.diff_method,
             "params_total": n_params(self),
             "params_encoder": n_params(self.encoder),
             "params_readout": n_params(self.readout),
@@ -295,20 +263,17 @@ class GraphQNN(nn.Module):
         }
 
 
-def build_model(cfg: Dict, in_dim: int, n_classes: int, encoder: str, classifier: str,
-                dataset: Optional[str] = None) -> GraphQNN:
+def build_model(cfg: Dict, in_dim: int, n_classes: int, encoder: str, dataset: Optional[str] = None) -> GraphQNN:
     m = model_cfg(cfg, dataset) if dataset is not None else cfg["model"]
     return GraphQNN(
         in_dim=in_dim,
         n_classes=n_classes,
         encoder=encoder,
-        classifier=classifier,
         hidden=int(m.get("hidden", 64)),
         dropout=float(m.get("dropout", 0.5)),
         n_qubits=int(m["n_qubits"]),
         n_layers=int(m["n_layers"]),
         angle_scale=float(m.get("angle_scale", np.pi)),
-        use_head=bool(m.get("use_head", True)),
         head_hidden=int(m.get("head_hidden", 32)),
         pl_device=str(m.get("pl_device", "default.qubit")),
         diff_method=str(m.get("diff_method", "backprop")),

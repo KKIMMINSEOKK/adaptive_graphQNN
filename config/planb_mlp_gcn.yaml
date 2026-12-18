@@ -13,8 +13,6 @@ experiment:
   runs:
     encoders:
     - mlp
-    classifiers:
-    - quantum
     seeds:
     - 0
     - 1
@@ -28,7 +26,6 @@ experiment:
     n_qubits: 8
     n_layers: 2
     angle_scale: 3.141592653589793
-    use_head: true
     head_hidden: 32
     pl_device: default.qubit
     diff_method: backprop
@@ -39,63 +36,3 @@ experiment:
     weight_decay_scope: encoder
     grad_clip_norm: 0.0
     output_dir: artifacts/planb/mlp/gcn/models
-  finite_shots:
-    shots:
-    - 128
-    - 256
-    - 512
-    - 1024
-    measurement_reps: 10
-    random_seed_base: 91000
-    reconstruction_tolerance: 0.0001
-    output_dir: artifacts/planb/gcn/finite_shots
-  adaptive_shots:
-    stages:
-    - 128
-    - 256
-    - 512
-    - 1024
-    measurement_reps: 10
-    calibration_reps: 20
-    calibration_quantiles:
-    - 0.9
-    - 0.95
-    - 0.99
-    primary_quantile: 0.95
-    random_seed_base: 73000
-    output_dir: artifacts/planb/gcn/adaptive_shots
-  neighbor_study:
-    mlp_model_dir: artifacts/planb/mlp/gcn/models
-    output_dir: artifacts/planb/gcn/neighbor_study
-    engine: torch
-    device: auto
-    batch: 64
-    drop_families: []
-    select_from:
-    - artifacts/planb/sage/neighbor_study/screen
-    - artifacts/planb/gcn/neighbor_study/screen
-    extra_policies:
-    - rule: evidence
-      weights: gcn
-      lam: 2.0
-    - rule: evidence
-      weights: uni
-      lam: 2.0
-    screen:
-      seeds:
-      - 0
-      - 1
-      reps: 4
-      random_seed_base: 120000
-      grid: planb
-    final:
-      seeds:
-      - 0
-      - 1
-      - 2
-      - 3
-      - 4
-      reps: 20
-      random_seed_base: 340000
-  aggregation:
-    output_dir: artifacts/planb/gcn/summary

@@ -8,8 +8,7 @@
 # lambda and k were fixed before this dataset was added, so it is held out for that choice.
 # Checkpoints: artifacts/planb/roman/models. Experiments: run_experiments.sh.
 experiment:
-  title: Plan B on a real heterophilous graph with strong class compatibility (Roman-empire,
-    GraphSAGE + 10-qubit VQC)
+  title: GraphSAGE + 10-qubit VQC, Roman-empire
   data:
     root: data/graphs
     datasets:
@@ -18,8 +17,6 @@ experiment:
   runs:
     encoders:
     - sage
-    classifiers:
-    - quantum
     seeds:
     - 0
     - 1
@@ -33,7 +30,6 @@ experiment:
     n_qubits: 10
     n_layers: 2
     angle_scale: 3.141592653589793
-    use_head: true
     head_hidden: 32
     pl_device: default.qubit
     diff_method: backprop
@@ -45,53 +41,19 @@ experiment:
     grad_clip_norm: 0.0
     output_dir: artifacts/planb/roman/models
     readout: basis
-  finite_shots:
-    shots:
-    - 128
-    - 256
-    - 512
-    - 1024
-    measurement_reps: 10
-    random_seed_base: 91000
-    reconstruction_tolerance: 0.0001
-    output_dir: artifacts/planb/roman/finite_shots
-  adaptive_shots:
-    stages:
-    - 128
-    - 256
-    - 512
-    - 1024
-    measurement_reps: 10
-    calibration_reps: 20
-    calibration_quantiles:
-    - 0.9
-    - 0.95
-    - 0.99
-    primary_quantile: 0.95
-    random_seed_base: 73000
-    output_dir: artifacts/planb/roman/adaptive_shots
+  # Finite-shot experiments (src/neighbor_study.py, run_experiments.sh). Every pool node
+  # (all non-training nodes) is measured in cumulative stages; the AS thresholds are
+  # calibrated on validation nodes (calibration_reps repetitions); `reps` measurement
+  # repetitions per (dataset, seed) are shared by all policies (common random numbers).
   neighbor_study:
-    mlp_model_dir: artifacts/planb/mlp/roman/models   # graph-free MLP + VQC (config/planb_mlp_roman.yaml), kNN-space ablation
+    stages: [128, 256, 512, 1024]
+    calibration_reps: 20
+    reps: 20
+    random_seed_base: 340000
+    reconstruction_tolerance: 1.0e-4   # exact distribution vs saved analytic probabilities
+    mlp_model_dir: artifacts/planb/mlp/roman/models   # graph-free MLP + VQC angles (kNN-space control)
     output_dir: artifacts/planb/roman/neighbor_study
+    # Policy simulation engine: torch (batched, GPU if available; same rows as numpy) or numpy.
     engine: torch
     device: auto
     batch: 32
-    drop_families: []
-    screen:
-      seeds:
-      - 0
-      - 1
-      reps: 4
-      random_seed_base: 120000
-      grid: planb
-    final:
-      seeds:
-      - 0
-      - 1
-      - 2
-      - 3
-      - 4
-      reps: 20
-      random_seed_base: 340000
-  aggregation:
-    output_dir: artifacts/planb/roman/summary

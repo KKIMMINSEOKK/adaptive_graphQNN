@@ -11,7 +11,6 @@ experiment:
     normalize_features: {default: true, actor: false}
   runs:
     encoders: [sage]
-    classifiers: [quantum]
     seeds: [0, 1, 2, 3, 4]
   model:
     device: auto
@@ -20,7 +19,6 @@ experiment:
     n_qubits: 8
     n_layers: 2
     angle_scale: 3.141592653589793
-    use_head: true
     head_hidden: 32
     pl_device: default.qubit
     diff_method: backprop
@@ -33,40 +31,19 @@ experiment:
     output_dir: artifacts/planb/sage/models
     per_dataset:
       actor: {lr: 0.05, epochs: 200, patience: 200}
-  finite_shots:
-    shots: [128, 256, 512, 1024]
-    measurement_reps: 10
-    random_seed_base: 91000
-    reconstruction_tolerance: 1.0e-4
-    output_dir: artifacts/planb/sage/finite_shots
-  adaptive_shots:
-    stages: [128, 256, 512, 1024]
-    measurement_reps: 10
-    calibration_reps: 20
-    calibration_quantiles: [0.90, 0.95, 0.99]
-    primary_quantile: 0.95
-    random_seed_base: 73000
-    output_dir: artifacts/planb/sage/adaptive_shots
+  # Finite-shot experiments (src/neighbor_study.py, run_experiments.sh). Every pool node
+  # (all non-training nodes) is measured in cumulative stages; the AS thresholds are
+  # calibrated on validation nodes (calibration_reps repetitions); `reps` measurement
+  # repetitions per (dataset, seed) are shared by all policies (common random numbers).
   neighbor_study:
-    mlp_model_dir: artifacts/planb/mlp/sage/models   # graph-free MLP + VQC (config/planb_mlp_sage.yaml), kNN-space ablation
+    stages: [128, 256, 512, 1024]
+    calibration_reps: 20
+    reps: 20
+    random_seed_base: 340000
+    reconstruction_tolerance: 1.0e-4   # exact distribution vs saved analytic probabilities
+    mlp_model_dir: artifacts/planb/mlp/sage/models   # graph-free MLP + VQC angles (kNN-space control)
     output_dir: artifacts/planb/sage/neighbor_study
+    # Policy simulation engine: torch (batched, GPU if available; same rows as numpy) or numpy.
     engine: torch
     device: auto
     batch: 32
-    drop_families: []
-    select_from: [artifacts/planb/sage/neighbor_study/screen, artifacts/planb/gcn/neighbor_study/screen]
-    # The evidence configurations of the homophily study, confirmed as fixed references.
-    extra_policies:
-    - {rule: evidence, weights: gcn, lam: 2.0}
-    - {rule: evidence, weights: uni, lam: 2.0}
-    screen:
-      seeds: [0, 1]
-      reps: 4
-      random_seed_base: 120000
-      grid: planb
-    final:
-      seeds: [0, 1, 2, 3, 4]
-      reps: 20
-      random_seed_base: 340000
-  aggregation:
-    output_dir: artifacts/planb/sage/summary

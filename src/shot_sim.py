@@ -16,11 +16,49 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 import numpy as np
+import pennylane as qml
 import torch
 
 from .common import load_dataset, model_dir, split_indices
-from .finite_shots import head_probs, joint_probabilities, safe_load, stable_code
-from .models import GraphQNN, build_model
+from .models import GraphQNN, apply_ansatz, build_model
+
+
+def safe_load(path: str):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def stable_code(*parts: str) -> int:
+    """Deterministic integer from strings (seeds the measurement random streams)."""
+    return sum((i + 1) * 131 * ord(c) for i, c in enumerate("/".join(parts))) % 100000
+
+
+def joint_probabilities(model: GraphQNN, angles: np.ndarray) -> np.ndarray:
+    """Exact joint Z-basis distribution over the measured readout wires, shape (N, 2^k)."""
+    n, L = model.n_qubits, model.n_layers
+    wires = list(model.readout.measured_wires)
+    weights = model.readout.weights.detach().cpu().numpy().astype(np.float64)
+    dev = qml.device("default.qubit", wires=n)
+
+    @qml.qnode(dev, interface=None)
+    def circuit(a, w):
+        apply_ansatz(a, w, n, L)
+        return qml.probs(wires=wires)
+
+    joint = np.asarray(circuit(angles, weights), dtype=np.float64).reshape(len(angles), 2 ** len(wires))
+    joint = np.clip(joint, 0.0, None)
+    return joint / joint.sum(axis=1, keepdims=True)
+
+
+def head_probs(model: GraphQNN, dist: np.ndarray) -> np.ndarray:
+    """Class probabilities from an exact or empirical distribution over the measured wires:
+    the readout features (<Z_i> or basis frequencies) are re-estimated and fed to the head."""
+    feats = model.readout.features_from_distribution(dist)
+    with torch.no_grad():
+        lp = model.head_log_probs(torch.tensor(feats, dtype=torch.float32))
+    return torch.exp(lp).numpy().astype(np.float64)
 
 
 @dataclass
@@ -41,9 +79,11 @@ class ShotContext:
 
 
 def load_context(cfg: Dict, dataset: str, seed: int, encoder: str = "gcn") -> ShotContext:
-    mdir = model_dir(cfg, dataset, encoder, "quantum", seed)
+    """Trained model, exact measurement distributions and graph of one (dataset, seed).
+    The exact distribution is checked against the analytic test probabilities saved at training."""
+    mdir = model_dir(cfg, dataset, encoder, seed)
     data, n_classes = load_dataset(cfg, dataset, seed)
-    model = build_model(cfg, data.num_features, n_classes, encoder, "quantum", dataset)
+    model = build_model(cfg, data.num_features, n_classes, encoder, dataset)
     model.load_state_dict(safe_load(os.path.join(mdir, "model.pt")))
     model.eval()
     with torch.no_grad():
@@ -53,7 +93,7 @@ def load_context(cfg: Dict, dataset: str, seed: int, encoder: str = "gcn") -> Sh
 
     saved = np.load(os.path.join(mdir, "analytic_outputs.npz"))
     err = float(np.max(np.abs(p_an[saved["test_idx"]] - saved["p_test"])))
-    if err > float(cfg["finite_shots"].get("reconstruction_tolerance", 1e-4)):
+    if err > float(cfg["neighbor_study"].get("reconstruction_tolerance", 1e-4)):
         raise RuntimeError(f"Joint reconstruction mismatch for {dataset} seed={seed}: {err:.3g}")
 
     idx = {k: v.numpy() for k, v in split_indices(data).items()}
